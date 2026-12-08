@@ -1,0 +1,69 @@
+# Cloudflare monitoring proof of concept
+
+NextSeason · December 8, 2026 · [Issue #18](https://github.com/Trial-by-Fyre/NextSeason/issues/18)
+
+## Executive summary
+
+**Keep Cloudflare as the preferred candidate and investigate further before adoption.** The prototype records a synthetic change before trying to queue it. Local tests showed that a queue outage can leave the event intact for a later run, and redelivery can complete the simulated work without duplicating it. The estimated Cloudflare bill is about **$5/month** at the modeled workloads, within the initial $5–10 target. The remaining question is whether deployed Workers can reliably reach APNs over HTTP/2. The Cloudflare bindings and live APNs delivery were outside the tests that ran. Keep Supabase available if the platform fails those checks or requires a relay whose cost or maintenance outweighs the benefits.
+
+The POC is isolated under [Experiments/CloudflareMonitoring](../../Experiments/CloudflareMonitoring/README.md). The app continues to calculate season status in `NextSeasonCalculator` and schedule local alerts in `NotificationService`. The POC treats a newer TVMaze timestamp as a synthetic event for the experiment. Actual season-change classification, MotN, watchlists, installation identity and the six-hour detection target remain separate architecture work. [TVMaze investigation](2026-12-07-tvmaze-incremental-monitoring.md)
+
+## Evidence by test level
+
+| Area | What the evidence shows |
+| --- | --- |
+| Scheduled handler and SQL | Invoked the actual JavaScript handler with fixture responses. Tested the checked-in migration and SQL against local SQLite through a D1-shaped adapter. Matched four fixed public TVMaze IDs, initialized a baseline, preserved good values on network, 429 and parse errors, ignored regressed timestamps, and rolled back the baseline and event together on a database error. |
+| Event and Queue logic | Tested producer and consumer handlers with simulated bindings. A failed enqueue left the durable event pending and a later scheduled run dispatched it even when TVMaze failed. An ambiguous enqueue could send the same ID twice. A transient failure retried, and repeated delivery preserved one record of successful processing. A simulated dead-letter delivery recorded the exhaustion without deleting the event. |
+| APNs signing | Locally generated a disposable P-256 key, imported its PKCS#8 bytes, and verified a 64-byte ES256 JWT signature with Web Crypto. This used test identifiers and exercised cryptography only. |
+| Wrangler and live TVMaze | The shell's Node executable was incompatible with the host architecture, Wrangler was unavailable, and this environment could not resolve npm or TVMaze. Seven automated cases passed using a local Node runtime. The documented Wrangler smoke procedure remains unrun. That step verifies native D1 migration and binding sharing, local cron invocation, real queue retries and dead-letter routing, and live TVMaze egress where DNS works. |
+| Hosted verification | Automatic cron execution, deployed D1 behavior and throughput, hosted Queue redelivery and retention, and Worker-to-APNs transport remain unverified. No Cloudflare resources were provisioned and no APNs requests were sent. |
+
+## Durable events and failure recovery
+
+- **Recorded.** An advancing provider timestamp and its event commit together through a SQLite trigger. Initial observations establish a baseline. The event key includes show ID and provider timestamp. A missing index entry or failed response leaves the last known observation intact, consistent with #18's distinction between missing data and confirmed information.
+- **Queued.** The next scheduled run retries recorded events that lack a successful enqueue marker. Cloudflare documents at-least-once delivery, so an uncertain enqueue or failure to save the marker can result in duplicate messages. The Queue message points to the event. The database remains the source for reconciliation. [Delivery guarantees](https://developers.cloudflare.com/queues/reference/delivery-guarantees/) · [D1 batch semantics](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch)
+- **Processed.** The consumer conditionally records simulated success and acknowledges the message afterwards. This proves idempotency for a database write under the tested scenarios. An APNs submission introduces a crash window between Apple's acceptance and the database write. Keep a separate durable attempt record per target installation or token and define how to handle ambiguous sends. A successful response does not establish delivery or display.
+- **Dead-lettered.** The prototype configures two retries after the initial attempt and a separate dead-letter queue. Its handler records terminal failure so the event remains inspectable. Cloudflare documents that exhausted messages are discarded if no dead-letter queue is configured. Queue retention can expire work even with a dead-letter queue. Production needs alerts on pending dispatch age and dead-letter count, reconciliation of accepted enqueues with no outcome, explicit replay and a bounded policy for poison messages. The prototype recovers unsent work, and leaves expiry, replay and hosted failure behavior for follow-up. [Retries](https://developers.cloudflare.com/queues/configuration/batching-retries/) · [Dead-letter queues](https://developers.cloudflare.com/queues/configuration/dead-letter-queues/) · [Queue retention](https://developers.cloudflare.com/queues/platform/limits/)
+
+Only the fixed show IDs and timestamps enter this POC. A production handoff would preserve observation time, provider provenance and check health alongside the last good data. That information supports the product's stale, missing, and provider-failure distinctions. [Issue #18 data-quality decision](https://github.com/Trial-by-Fyre/NextSeason/issues/18#issuecomment-7499682012)
+
+## APNs compatibility
+
+APNs requires HTTP/2 over TLS 1.2 or later. Development uses `api.sandbox.push.apple.com:443` and production uses `api.push.apple.com:443`. Each send uses a token and bundle topic for the matching app environment. The request carries a bearer JWT signed with Apple's P-256 key using ES256, with key ID in `kid`, team ID in `iss`, and UTC epoch seconds in `iat`. Reuse the JWT over a 20–60 minute refresh window per Apple's guidance. Multiple Worker isolates can rotate independently, so a deployed test should check for token-refresh errors under repeated sends. Store the private `.p8` key in a Worker secret and keep credential material and device tokens out of logs and the repository. [APNs connection](https://developer.apple.com/documentation/usernotifications/establishing-a-connection-to-apns) · [Token authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns) · [Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+
+| APNs result | Handling to verify |
+| --- | --- |
+| 200 | Record acceptance and the `apns-id` for correlation. Confirm device receipt separately in a test. |
+| 403 authentication or environment error | Refresh an expired provider JWT. For missing/invalid keys or wrong environment, pause the affected sends and correct configuration. |
+| 400 bad device token or token/topic mismatch, or 410 expired/unregistered | Stop retrying that token for the affected topic and environment. Check configuration and registration timestamps before invalidating an installation's current registration. |
+| 429 | Back off for device throttling. For excessive provider JWT changes, fix token reuse. |
+| 5xx, timeout or dropped connection | Follow Apple's 15-minute delay for 5xx and bound retry age and attempts. On transport loss, handle the possibility Apple accepted the request before the response was lost. |
+
+[Apple response guidance](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) · [Notification request format](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns)
+
+Cloudflare documents outbound `fetch()`. A Cloudflare maintainer described a case where deployed `fetch()` reached APNs through Cloudflare's proxy while local workerd failed. Cloudflare's `node:http2` flag documents stubs, so it provides no basis to assume a usable client. Treat deployed `fetch()` as the first transport candidate and test it on the exact deployed path. A local macOS HTTP/2 client would check the Apple side only. Verify a sandbox test with a separately authorized Worker, push-enabled test build and device, environment-matched token, correct topic, Key ID, Team ID and a private key installed securely. Record both APNs acceptance and receipt, and exercise a bounded set of negative responses. Production endpoint validation is a separate approval boundary. [Cloudflare protocols](https://developers.cloudflare.com/workers/reference/protocols/) · [Local versus deployed workerd report](https://github.com/cloudflare/workerd/issues/4841) · [Compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-nodejs-http2-module)
+
+## Operating cost and limits
+
+Illustrative 30-day estimates use the TVMaze report's reconciliations and 20% daily update case. There are eight index calls per day. Model one daily detail read per show, plus one additional read for each of the 20% updated that day. Assume up to 50 details per work item, 1% of detail reads become alertable changes, three installation deliveries per change, and one small message per work item or installation. Count one consumer invocation per message as a conservative baseline before retries. D1 allowances below model four rows read and six rows written per detail or delivery including estimated index and bookkeeping work. These are sizing assumptions. This POC measures neither cloud usage nor actual notification frequency.
+
+| Monthly model | 600 shows | 1,500 shows | 3,000 shows |
+| --- | ---: | ---: | ---: |
+| Outbound TVMaze GETs | 21,840 | 54,240 | 108,240 |
+| Detail work items / installation deliveries | 450 / 648 | 1,080 / 1,620 | 2,160 / 3,240 |
+| Worker invocations, with 240 cron runs | 1,338 | 2,940 | 5,640 |
+| Worker CPU at illustrative 100 ms/invocation | 0.134M ms | 0.294M ms | 0.564M ms |
+| D1 rows read / written, rounded | 89K / 133K | 222K / 334K | 445K / 667K |
+| Snapshot data at 1–5 kB/show | 0.6–3 MB | 1.5–7.5 MB | 3–15 MB |
+| Queue operations at three per message | 3,294 | 8,100 | 16,200 |
+| Estimated Cloudflare bill at these assumptions | ~$5 | ~$5 | ~$5 |
+
+- **Billing.** Workers Paid starts at $5/month with 10M requests and 30M CPU-ms per month. D1 includes 25B reads, 50M writes and 5 GB of account storage. Queues includes 1M operations per month with $0.40 per additional million. Each retry adds a read and dead-letter handling adds operations. Outgoing Worker subrequests do not add to the Workers request bill, but do count against runtime and provider limits. Provider fees such as MotN are separate. Account-wide usage, sustained notification fan-out, retries, D1 indexes and history retention, detailed logging, or a relay can raise the estimate. [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) · [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/) · [Queues pricing](https://developers.cloudflare.com/queues/platform/pricing/)
+- **Scheduling and concurrency.** Cron uses UTC. Paid cron at the candidate three-hour interval has up to 15 minutes CPU and wall time. Queue consumers also have a 15-minute wall limit, with configurable paid CPU up to five minutes. D1 allows 1,000 queries per invocation on Paid, counts a batch as one query toward that limit, caps a database at 10 GB, and executes each database's queries serially. Queue batch size is capped at 100 messages. Paid retention defaults to four days and can be configured up to 14. [Cron triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) · [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) · [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) · [Queue limits](https://developers.cloudflare.com/queues/platform/limits/)
+- **External request pacing and visibility.** TVMaze documents at least 20 calls per 10 seconds per IP under normal conditions. At one request per second, a 3,000-show reconciliation would take about 50 minutes, beyond one invocation. Stagger work into bounded chunks, limit aggregate request bursts across consumers, prioritize changed shows, and back off on 429s. Verify actual egress behavior and D1 row metrics before sizing production concurrency. Monitor last healthy poll, observed detection lag, queue and outbox age, retries, dead letters, and APNs outcomes by category. Exercise recovery from a missed scheduled run and expired messages. Budget for retained events, index growth, usage alerts and an operational replay procedure. [TVMaze limits](https://www.tvmaze.com/api#rate-limiting) · [Workers observability](https://developers.cloudflare.com/workers/observability/) · [Queue metrics](https://developers.cloudflare.com/queues/observability/metrics/)
+
+## Recommendation and verification order
+
+Keep Cloudflare provisionally preferred. First run the documented local Wrangler smoke test. With separate approval, run an isolated hosted Cron/D1/Queues test and an APNs sandbox transport and delivery test. Take measurements before fixing cadence, reconciliation strategy or fan-out. Use the longitudinal TVMaze experiment to validate the six-hour detection target independently of Cloudflare's execution and APNs delivery. Reconsider the platform if deployed APNs transport proves unreliable or the measured operational burden changes the economics. Existing local monitoring remains in service.
+
+Recorded by Codex.

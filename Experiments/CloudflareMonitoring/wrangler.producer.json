@@ -1,0 +1,15 @@
+{
+  "name": "nextseason-poc-monitor",
+  "main": "producer.mjs",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": ["0 */3 * * *"] },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "nextseason-poc",
+    "database_id": "00000000-0000-4000-8000-000000000018"
+  }],
+  "queues": { "producers": [{ "binding": "NOTIFICATIONS", "queue": "nextseason-poc-notifications" }] }
+}

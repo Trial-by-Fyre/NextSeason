@@ -54,7 +54,7 @@ The project uses:
 - StoreKit 2
 - BackgroundTasks
 - UserNotifications
-- XCTest and XCUITest
+- Swift Testing for unit tests and XCUITest for UI tests
 - SQLite for TheTVDB-to-TVMaze identifier mapping
 - TheTVDB API
 - TVMaze API
@@ -104,7 +104,7 @@ Read [Building NextSeason TV with AI](Documentation/AI-Assisted%20Development%20
 
 ## Testing
 
-NextSeason includes unit and UI tests covering areas such as:
+NextSeason includes unit tests written with Swift Testing and UI tests written with XCUITest, covering areas such as:
 
 - Search behavior and TheTVDB integration
 - Show detail behavior

@@ -1,0 +1,10 @@
+{
+  "name": "nextseason-app-attest-poc",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": {
+    "node-app-attest": "2.2.0"
+  }
+}

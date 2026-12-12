@@ -1,0 +1,20 @@
+{
+  "name": "nextseason-poc-appattest",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-12-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": [] },
+  "vars": {
+    "APP_TEAM_ID": "JTVUXCB28U",
+    "APP_BUNDLE_ID": "com.TrialByFyre.NextSeason.AppAttestPOC",
+    "ALLOW_DEVELOPMENT_ENVIRONMENT": "true"
+  },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "nextseason-poc-appattest",
+    "database_id": "00000000-0000-4000-8000-0000000a7735",
+    "migrations_dir": "migrations"
+  }]
+}

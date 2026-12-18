@@ -1,0 +1,19 @@
+{
+  "name": "storekitserver",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@apple/app-store-server-library": "4.0.0",
+    "node-app-attest": "2.2.0"
+  },
+  "devDependencies": {
+    "wrangler": "4.176.0"
+  }
+}

@@ -13,9 +13,10 @@
 #                              restore happened outside the runbook (canary alert):
 #                              record it, mark pending journal rows uncertain
 #   3                          re-apply main migrations if the restored schema is older
-#   4 <restore-point-ms>       list journal rows to replay (#25 replays with replayOperation)
-#   4 <restore-point-ms> --replayed
-#                              confirm the replay is done; only then is step 4 recorded
+#   4                          list journal rows to replay: every committed or uncertain
+#                              row of the last 31 days (#25 replays with replayOperation,
+#                              which skips operations the restored DB already has)
+#   4 --replayed               confirm the replay is done; only then is step 4 recorded
 #   5                          new epoch, fence and epoch mirror (also the abort path from 1)
 #   6                          quota from checkpoints; reset restore-detection marks
 #   7                          requeue in-flight outbox rows, resume queues, maintenance off
@@ -46,7 +47,8 @@ render() { # file key=value...
   printf '%s' "$sql"
 }
 d1() { # database sql
-  wr d1 execute "$1" --remote --json --command "$2"
+  # --command=... : SQL starting with "--" (a comment) must not parse as a flag.
+  wr d1 execute "$1" --remote --json --command="$2"
 }
 # Last statement's first row, field $2, from wrangler's --json output.
 field() {
@@ -91,14 +93,23 @@ case "$step" in
       wr d1 time-travel restore "$main" --bookmark="$bookmark" ||
         refuse "the Time Travel call failed. Retry it with: $0 $env_name 2r $restore_id $bookmark"
     fi
+    # A timestamp's bookmark can land earlier than the timestamp (hosted drill,
+    # Dec 19). Show where the restored data actually ends.
+    out=$(d1 "$main" "$(cat "$here/sql/restored-point.sql")")
+    echo "Latest write in the restored main DB: $(node -e 'const v=Number(process.argv[1]); console.log(v ? new Date(v).toISOString() : "none")' "$(field "$out" latest_ms)")"
+    echo "If that isn't where you meant to restore to, pick another bookmark (wrangler d1 time-travel info) and run step 2r."
     ;;
-  2r) # retry only the Time Travel call after a failed step 2
+  2r) # restore again while still at step 2: retry a failed Time Travel call,
+      # or choose another bookmark if the restored data doesn't end where
+      # intended. No assumption is made about how far a timestamp's bookmark
+      # can be from the timestamp: the owner checks the printed result.
     bookmark=${4:?bookmark}
     [[ "$bookmark" =~ ^[0-9a-f-]{16,128}$ ]] || { echo "bookmark looks wrong" >&2; exit 2; }
     require_step 2
-    out=$(d1 "$journal" "$(cat "$here/sql/check-step.sql")")
-    [[ "$(field "$out" runbook_bookmark)" == "$bookmark" ]] || refuse "step 2 recorded a different bookmark."
-    wr d1 time-travel restore "$main" --bookmark="$bookmark"
+    d1 "$journal" "UPDATE flags SET runbook_bookmark = '$bookmark' WHERE id = 1 AND runbook_step = 2 AND runbook_restore_id = '$restore_id'" >/dev/null
+    wr d1 time-travel restore "$main" --bookmark="$bookmark" || refuse "the Time Travel call failed; retry step 2r."
+    out=$(d1 "$main" "$(cat "$here/sql/restored-point.sql")")
+    echo "Latest write in the restored main DB: $(node -e 'const v=Number(process.argv[1]); console.log(v ? new Date(v).toISOString() : "none")' "$(field "$out" latest_ms)")"
     ;;
   3)
     require_step 2
@@ -106,12 +117,11 @@ case "$step" in
     d1 "$journal" "UPDATE flags SET runbook_step = 3 WHERE id = 1 AND runbook_step = 2 AND runbook_restore_id = '$restore_id'" >/dev/null
     ;;
   4)
-    point=${4:?restore point in ms}; [[ "$point" =~ ^[0-9]{10,16}$ ]] || { echo "bad restore point" >&2; exit 2; }
     require_step 2 3
-    if [[ "${5:-}" != "--replayed" ]]; then
-      d1 "$journal" "$(render step4-list-replay.sql restore_point_ms="$point")"
+    if [[ "${4:-}" != "--replayed" ]]; then
+      d1 "$journal" "$(cat "$here/sql/step4-list-replay.sql")"
       echo "Replay the rows above, in seq order, with the #25 handlers (replayOperation)."
-      echo "Then confirm with: $0 $env_name 4 $restore_id $point --replayed"
+      echo "Then confirm with: $0 $env_name 4 $restore_id --replayed"
       exit 0
     fi
     out=$(d1 "$journal" "$(render step4-journal.sql restore_id="$restore_id")"); expect_step "$out" 4

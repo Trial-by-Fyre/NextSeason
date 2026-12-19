@@ -20,13 +20,16 @@ log() { printf '\n[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
 cleanup() {
   log "Cleanup: deleting every throwaway resource"
+  # Consumers first (the Worker delete is refused while it consumes a queue).
+  wr queues consumer remove "$q" nextseason-dev 2>&1 | tail -1
+  wr queues consumer remove "$dlq" nextseason-dev 2>&1 | tail -1
   wr delete --name nextseason-dev --force 2>&1 | tail -2
-  wr queues consumer remove "$q" nextseason-dev 2>/dev/null | tail -1
-  wr queues consumer remove "$dlq" nextseason-dev 2>/dev/null | tail -1
   wr queues delete "$q" 2>&1 | tail -1
   wr queues delete "$dlq" 2>&1 | tail -1
-  wr d1 delete "$main" -y 2>&1 | tail -1
-  wr d1 delete "$journal" -y 2>&1 | tail -1
+  # Delete D1 by name from outside Server/, so wrangler.jsonc's placeholder
+  # IDs aren't used.
+  (cd "$(mktemp -d)" && npx --prefix "$OLDPWD" wrangler d1 delete "$main" -y 2>&1 | tail -1 &&
+    npx --prefix "$OLDPWD" wrangler d1 delete "$journal" -y 2>&1 | tail -1)
   rm -f "$cfg"
   log "Remaining (should be empty):"
   wr d1 list 2>/dev/null | grep -E "nextseason-dev" || echo "  no D1"
@@ -44,6 +47,8 @@ jget() { node -e 'let v=JSON.parse(process.argv[1]);for(const k of process.argv[
 wr whoami | grep -iE "account|logged" | head -3
 if wr d1 list 2>/dev/null | grep -q "$main"; then echo "Resources from an earlier run exist; run --cleanup-only first." >&2; exit 1; fi
 rm -f "$results"; trap cleanup EXIT
+failures=0
+fail() { failures=$((failures + 1)); echo "  FAIL: $*"; }
 
 log "1. Create throwaway resources"
 main_id=$(wr d1 create "$main" 2>&1 | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
@@ -105,10 +110,10 @@ wait_for "lost row recovered by the sweeper" 900 "$(count validation_ok done) >=
 log "4. Restore drill through the runbook (criteria a and b, P1-R1, R3, R4, R4c)"
 export WRANGLER_CONFIG=validation/wrangler.validation.jsonc
 v1=$(jget "$(api token POST)" version); e1=$(jget "$(api event POST)" seq)
-sleep 5; restore_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ); restore_ms=$(( $(date -u +%s) * 1000 )); sleep 5
+sleep 5; restore_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 5
 v2=$(jget "$(api token POST)" version); v3=$(jget "$(api token POST)" version)
 e2=$(jget "$(api event POST)" seq); e3=$(jget "$(api event POST)" seq)
-record before_restore "{\"v1\":\"$v1\",\"v2\":\"$v2\",\"v3\":\"$v3\",\"seq\":[$e1,$e2,$e3]}"
+record before_restore "{\"restore_ts\":\"$restore_ts\",\"v1\":\"$v1\",\"v2\":\"$v2\",\"v3\":\"$v3\",\"seq\":[$e1,$e2,$e3]}"
 # Writers that start before maintenance: A writes mid-drain, B after the restore.
 api 'inflight?wait=120&name=A' POST 1200 > validation/.inflight-A & pa=$!
 api 'inflight?wait=900&name=B' POST 1200 > validation/.inflight-B & pb=$!
@@ -126,17 +131,26 @@ wait "$pa"; wait "$pb"
 record inflight_A_after_step1 "$(cat validation/.inflight-A)"
 record inflight_B_after_restore "$(cat validation/.inflight-B)"
 rm -f validation/.inflight-A validation/.inflight-B
+[[ "$(jget "$(cat "$results")" inflight_A_after_step1.outcome)" == fenced ]] || fail "writer A wasn't fenced"
+[[ "$(jget "$(cat "$results")" inflight_B_after_restore.outcome)" =~ ^(expired|fenced)$ ]] || fail "writer B committed after the restore"
 scripts/restore/runbook.sh dev 3 "$rid"
-scripts/restore/runbook.sh dev 4 "$rid" "$restore_ms"
-scripts/restore/runbook.sh dev 4 "$rid" "$restore_ms" --replayed
+scripts/restore/runbook.sh dev 4 "$rid"
+scripts/restore/runbook.sh dev 4 "$rid" --replayed
 scripts/restore/runbook.sh dev 5 "$rid"
 scripts/restore/runbook.sh dev 6 "$rid"
 scripts/restore/runbook.sh dev 7 "$rid"
 unset WRANGLER_CONFIG
 restored=$(jget "$(api token)" version); v4=$(jget "$(api token POST)" version); e4=$(jget "$(api event POST)" seq)
 record after_restore "{\"restored_version\":\"$restored\",\"restored_equals_v1\":$([[ $restored == "$v1" ]] && echo true || echo false),\"v4\":\"$v4\",\"v4_reused\":$([[ $v4 == "$v1" || $v4 == "$v2" || $v4 == "$v3" ]] && echo true || echo false),\"new_seq\":$e4,\"autoincrement_rewound\":$([[ "$e4" -le "$e3" ]] && echo true || echo false)}"
+[[ "$restored" == "$v1" ]] || fail "restored data doesn't match the restore point (restore landed earlier than $restore_ts)"
+[[ "$v4" != "$v1" && "$v4" != "$v2" && "$v4" != "$v3" ]] || fail "token version reused"
 wait_for "after step 7: maintenance off, no validation row left in flight" 900 "!s.journal.maintenanceMode && $(count validation_ok done) >= 6 && !s.outbox.some(r=>r.kind==='validation_ok'&&r.state!=='done')" && r=pass || r=fail; record post_runbook_outbox "\"$r\""
 log "Waiting one maintenance cron for the canary"; sleep 330
 record post_restore_status "$(api status)"
 
-log "5. Done. Results in $results; cleanup runs now."
+for key in queue_delivery dlq_dead sweeper_recovery post_runbook_outbox; do
+  [[ "$(jget "$(cat "$results")" "$key")" == pass ]] || fail "$key"
+done
+[[ "$(jget "$(cat "$results")" d1_semantics.pass)" == true ]] || fail "d1_semantics"
+log "5. Done with $failures failure(s). Results in $results; cleanup runs now."
+exit $(( failures > 0 ))

@@ -1,3 +1,5 @@
 results.json
 wrangler.validation.jsonc
 .inflight-*
+probe.json
+run.log

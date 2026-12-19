@@ -52,7 +52,7 @@ function runbook(restoreId: string) {
     step2: (options: { alreadyRestored?: boolean } = {}) =>
       runSql(journal(), options.alreadyRestored ? "step2-already-restored-journal.sql" : "step2-journal.sql",
         { bookmark: "bm", restore_id: restoreId }),
-    replayList: (restorePointMs: number) => runSql(journal(), "step4-list-replay.sql", { restore_point_ms: restorePointMs }),
+    replayList: () => runSql(journal(), "step4-list-replay.sql"),
     step4: () => runSql(journal(), "step4-journal.sql", { restore_id: restoreId }),
     step5: async () => {
       const [row] = await runSql(journal(), "step5-journal.sql", { restore_id: restoreId });
@@ -272,7 +272,6 @@ describe("operation IDs, ordering and replay (F2)", () => {
     await addInstallation("i1");
     expect((await setStatus(await openContext(db()), "i1", "suspended")).ok).toBe(true); // op 1, before the restore point
     const restorePoint = await takeSnapshot(db());
-    const restorePointMs = (await openContext(db())).start;
     expect((await setStatus(await openContext(db()), "i1", "active")).ok).toBe(true); // op 2
     expect((await setStatus(await openContext(db()), "i1", "deleted")).ok).toBe(true); // op 3 (newest)
 
@@ -282,10 +281,12 @@ describe("operation IDs, ordering and replay (F2)", () => {
     await rb.step2();
     await restoreSnapshot(db(), restorePoint);
     expect(await statusOf("i1")).toBe("suspended");
+    const [point] = await runSql(db(), "restored-point.sql");
+    expect(Number(point!.latest_ms)).toBeGreaterThan(0);
 
-    // Step 4: the list starts 10 minutes before the restore point, so op 1 is
-    // included too; it is already present and is skipped.
-    const rows = await rb.replayList(restorePointMs);
+    // Step 4 lists every recent row, including op 1, which the restored DB
+    // already has; replay skips it by op_id.
+    const rows = await rb.replayList();
     expect(rows.map((r) => r.outcome)).toEqual(["committed", "committed", "committed"]);
     const replayCtx = await openContext(db());
     const results = [];
@@ -455,7 +456,7 @@ describe("restores outside the runbook: detection only (P1-R4a, F1)", () => {
     expect((await journal().prepare(`SELECT runbook_step FROM flags`).first<{ runbook_step: number }>())!.runbook_step).toBe(2);
     const outcomes = await journal().prepare(`SELECT DISTINCT outcome FROM journal`).all();
     expect(outcomes.results).toEqual([{ outcome: "uncertain" }]);
-    const rows = await rb.replayList(restorePointMs);
+    const rows = await rb.replayList();
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ action: "revoke_credential", outcome: "uncertain" });
     expect(rows.every((r) => r.outcome === "uncertain")).toBe(true);

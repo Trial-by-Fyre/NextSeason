@@ -19,6 +19,9 @@
 #   5                          new epoch, fence and epoch mirror (also the abort path from 1)
 #   6                          quota from checkpoints; reset restore-detection marks
 #   7                          requeue in-flight outbox rows, resume queues, maintenance off
+#   review <op-id> <applied|not_applied>
+#                              record the owner's review of an 'uncertain' journal row
+#                              (any time; starts its 90-day retention)
 set -euo pipefail
 
 env_name=${1:?backend}; step=${2:?step}; restore_id=${3:?restore id}
@@ -135,6 +138,12 @@ case "$step" in
     wr queues resume-delivery "$queue"; wr queues resume-delivery "$queue-dlq"
     out=$(d1 "$journal" "$(render step7-journal.sql restore_id="$restore_id")"); expect_step "$out" 0
     echo "Maintenance off."
+    ;;
+  review)
+    op_id=${4:?op id}; resolution=${5:?applied or not_applied}
+    [[ "$op_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "bad op id" >&2; exit 2; }
+    case "$resolution" in applied|not_applied) ;; *) echo "resolution must be applied or not_applied" >&2; exit 2 ;; esac
+    d1 "$journal" "$(render review-uncertain.sql op_id="$op_id" resolution="$resolution")"
     ;;
   *) echo "unknown step" >&2; exit 2 ;;
 esac

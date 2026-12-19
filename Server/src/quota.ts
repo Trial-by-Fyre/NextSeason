@@ -6,9 +6,14 @@
 import { getFlags, type Flags } from "./config";
 import { checkpointQuota, readJournalFlagsUncached } from "./journal";
 import { guardedBatch, type WriteContext } from "./db/guarded";
+import { raiseAlert } from "./ops";
 import { NOW_MS, newId } from "./db/sql";
 
 export const RESERVATION_TTL_MS = 10 * 60 * 1000;
+/** No provider call starts this close to the end of a billing period, so a
+ *  call (and clock skew with the provider) can't land in the next period
+ *  (ChatGPT follow-up 2). Longer than the reservation TTL. */
+export const BOUNDARY_BLACKOUT_MS = 60 * 60 * 1000;
 
 export interface QuotaPolicy {
   provider: string;
@@ -32,9 +37,19 @@ export const MOTN_POLICY: QuotaPolicy = {
   enabledFlag: "motnEnabled",
 };
 
-/** Monthly period keyed to an anchor day (UTC). The MotN billing anchor is
- *  account-specific [U]; the owner confirms it before #26. */
-export function monthlyPeriodKey(nowMs: number, anchorDay: number): string {
+export interface Period {
+  key: string;
+  startsAt: number;
+  endsAt: number;
+}
+
+/** Monthly period keyed to an anchor day (UTC, 1–28 so every month has it).
+ *  The MotN billing anchor is account-specific [U]; the owner confirms it
+ *  before #26. */
+export function monthlyPeriod(nowMs: number, anchorDay: number): Period {
+  if (!Number.isInteger(anchorDay) || anchorDay < 1 || anchorDay > 28) {
+    throw new Error("anchor day must be 1–28");
+  }
   const d = new Date(nowMs);
   let year = d.getUTCFullYear();
   let month = d.getUTCMonth();
@@ -45,7 +60,15 @@ export function monthlyPeriodKey(nowMs: number, anchorDay: number): string {
       year -= 1;
     }
   }
-  return `${year}-${String(month + 1).padStart(2, "0")}@${anchorDay}`;
+  return {
+    key: `${year}-${String(month + 1).padStart(2, "0")}@${anchorDay}`,
+    startsAt: Date.UTC(year, month, anchorDay),
+    endsAt: Date.UTC(year, month + 1, anchorDay),
+  };
+}
+
+export function monthlyPeriodKey(nowMs: number, anchorDay: number): string {
+  return monthlyPeriod(nowMs, anchorDay).key;
 }
 
 export type ReserveResult =
@@ -179,32 +202,85 @@ function settle(
 
 /**
  * Required immediately before the provider call (F8). Succeeds once, only for
- * a reservation that is still `reserved`, unexpired and in the current period
- * (a call is never charged to an earlier billing cycle, F3).
+ * a reservation that is still `reserved`, unexpired, in the current period,
+ * and not within the blackout before the period ends (database clock), so a
+ * call is never charged to the wrong billing cycle (F3, follow-up 2).
  */
 export async function markDispatched(
   db: D1Database,
   ctx: WriteContext,
   reservationId: string,
-  currentPeriodKey: string,
+  current: Pick<Period, "key" | "endsAt">,
+  blackoutMs = BOUNDARY_BLACKOUT_MS,
 ): Promise<boolean> {
   const outcome = await guardedBatch(db, ctx, (g) => [
     db.prepare(
       `UPDATE quota_reservations SET state = 'dispatched'
-        WHERE id = ?1 AND state = 'reserved' AND period_key = ?2 AND expires_at > ${NOW_MS} AND ${g.where}`,
-    ).bind(reservationId, currentPeriodKey),
+        WHERE id = ?1 AND state = 'reserved' AND period_key = ?2 AND expires_at > ${NOW_MS}
+          AND ${NOW_MS} + ?4 < ?3 AND ${g.where}`,
+    ).bind(reservationId, current.key, current.endsAt, blackoutMs),
   ]);
   return outcome.ok && outcome.results[0]!.meta.changes > 0;
 }
 
-/** Moves units from reserved to used, only from `dispatched`. Does nothing if
- *  the sweeper already settled the reservation. */
-export async function commit(db: D1Database, ctx: WriteContext, reservationId: string, actualUnits?: number) {
+/**
+ * Moves units from reserved to used, only from `dispatched`. Does nothing if
+ * the sweeper already settled the reservation. The provider's actual charge
+ * is what counts. An overrun (actual > reserved, follow-up 2) is charged in
+ * full, re-checkpointed in the journal, and alerted: warning above the
+ * planning limit, critical at the hard limit. Admission already refuses new
+ * work once the planning limit is reached.
+ */
+export async function commit(
+  deps: { db: D1Database; journal: D1Database },
+  ctx: WriteContext,
+  reservationId: string,
+  actualUnits?: number,
+): Promise<boolean> {
+  const { db } = deps;
   if (actualUnits !== undefined && (!Number.isInteger(actualUnits) || actualUnits < 0)) {
     throw new Error("actualUnits must be a non-negative integer");
   }
+  const reservation = await db
+    .prepare(`SELECT provider, period_key, units FROM quota_reservations WHERE id = ?`)
+    .bind(reservationId)
+    .first<{ provider: string; period_key: string; units: number }>();
   const outcome = await settle(db, ctx, reservationId, "dispatched", "committed", actualUnits);
-  return outcome.ok && outcome.results[1]!.meta.changes > 0;
+  const committed = outcome.ok && outcome.results[1]!.meta.changes > 0;
+  if (committed && reservation && actualUnits !== undefined && actualUnits > reservation.units) {
+    await recordOverrun(deps, ctx, reservation.provider, reservation.period_key);
+  }
+  return committed;
+}
+
+async function recordOverrun(
+  deps: { db: D1Database; journal: D1Database },
+  ctx: WriteContext,
+  provider: string,
+  periodKey: string,
+): Promise<void> {
+  const { db, journal } = deps;
+  const bucket = await db
+    .prepare(
+      `SELECT used + reserved AS total, provisional_used + provisional_reserved AS provisional,
+              hard_limit, planning_limit, provisional_limit
+         FROM quota_buckets WHERE provider = ? AND period_key = ?`,
+    )
+    .bind(provider, periodKey)
+    .first<{ total: number; provisional: number; hard_limit: number; planning_limit: number; provisional_limit: number }>();
+  if (!bucket) return;
+  let checkpointed = false;
+  try {
+    const flags = await readJournalFlagsUncached(journal);
+    checkpointed = !flags.maintenanceMode && (await checkpointQuota(journal, flags.journalFence, {
+      provider, periodKey, usedHighWater: bucket.total, provisionalHighWater: bucket.provisional,
+      hardLimit: bucket.hard_limit, planningLimit: bucket.planning_limit, provisionalLimit: bucket.provisional_limit,
+    }));
+  } catch {
+    checkpointed = false;
+  }
+  await raiseAlert(db, ctx, `quota_overrun:${provider}`,
+    bucket.total >= bucket.hard_limit || !checkpointed ? "critical" : "warning");
 }
 
 /** Returns units. Only from `reserved`: a dispatched call can't be released. */

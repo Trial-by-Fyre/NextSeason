@@ -9,7 +9,7 @@ import {
   clearJournalCache, journalBegin, readJournalFlagsUncached, replayOperation, resolvePending, runJournaled,
 } from "../src/journal";
 import { consume, consumeDeadLetters, dispatch, type Handler } from "../src/outbox";
-import { markDispatched, reserve, type QuotaPolicy } from "../src/quota";
+import { commit, markDispatched, release, reserve, type QuotaPolicy } from "../src/quota";
 import { checkRestoreCanary } from "../src/restore";
 import { disableTokenVersionStatement, newTokenVersion } from "../src/tokens";
 import { checkpointSelect } from "../scripts/restore/checkpoints.mjs";
@@ -339,6 +339,42 @@ describe("criterion (b): token versions are never reused after a restore", () =>
     expect(await count(`SELECT COUNT(*) FROM apns_tokens WHERE disabled_version IS NULL`)).toBe(1);
   });
 
+  it("P1-R4c: a delayed pre-restore APNs failure can't disable a token version the restore brought back", async () => {
+    await addInstallation("i1");
+    const v1 = newTokenVersion();
+    await registerToken("i1", v1);
+    const restorePoint = await takeSnapshot(db()); // the restored DB will hold v1 again
+    // A delivery to v1 is in flight (consumer context opened before maintenance)...
+    const inFlight = await openContext(db());
+    // ...and the device re-registers after the restore point.
+    const v2 = newTokenVersion();
+    await registerToken("i1", v2);
+
+    const rb = runbook(crypto.randomUUID());
+    await rb.step1();
+    await elapseDrain();
+    await rb.step2();
+    await restoreSnapshot(db(), restorePoint);
+    const disable = (ctx: WriteContext, version: string) =>
+      guardedBatch(db(), ctx, (g) => [disableTokenVersionStatement(db(), g.where, "i1", version)]);
+    // Before step 5 the restored fence equals the in-flight writer's, but its
+    // deadline has passed (the enforced drain): it commits nothing.
+    expect(await disable(pastDrain(inFlight), v1)).toEqual({ ok: false, reason: "expired" });
+    await rb.step4();
+    await rb.step5();
+    await rb.step6();
+    await rb.step7();
+    // After the runbook it is fenced outright.
+    expect(await disable(inFlight, v1)).toEqual({ ok: false, reason: "fenced" });
+    // A failure for the post-restore-point version v2, processed by a current
+    // writer, matches nothing in the restored DB.
+    const current = await disable(await openContext(db()), v2);
+    expect(current.ok && current.results[0]!.meta.changes).toBe(0);
+    const row = await db().prepare(`SELECT token_version, disabled_version FROM apns_tokens WHERE installation_id = 'i1'`)
+      .first<{ token_version: string; disabled_version: string | null }>();
+    expect(row).toEqual({ token_version: v1, disabled_version: null });
+  });
+
   it("events.seq rewinds with a restore, which is why cursors pair it with the epoch", async () => {
     const ins = (k: string) => db().prepare(
       `INSERT INTO events (event_key, show_id, kind, payload_json, detected_at, created_guard) VALUES (?, 1, 'k', '{}', 0, 'g')`,
@@ -423,6 +459,11 @@ describe("restores outside the runbook: detection only (P1-R4a, F1)", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ action: "revoke_credential", outcome: "uncertain" });
     expect(rows.every((r) => r.outcome === "uncertain")).toBe(true);
+    // The owner reviews each uncertain row; its retention starts only then.
+    const [reviewed] = await runSql(journal(), "review-uncertain.sql",
+      { op_id: String(rows[0]!.op_id), resolution: "applied" });
+    expect(reviewed).toMatchObject({ outcome: "uncertain", review_resolution: "applied" });
+    expect(reviewed!.reviewed_at).toBeGreaterThan(0);
     await rb.step4();
     await rb.step5();
     await rb.step6();
@@ -451,7 +492,7 @@ describe("quota after a restore (P1-R5, F3)", () => {
     for (const [period, units, cls] of [["p1", 3, "normal"], ["p1", 2, "provisional"], ["p2", 4, "normal"]] as const) {
       const r = await reserve(deps(), ctx, policy, period, units, cls);
       if (!r.ok) throw new Error(r.reason);
-      await markDispatched(db(), ctx, r.reservationId, period);
+      await markDispatched(db(), ctx, r.reservationId, { key: period, endsAt: Number.MAX_SAFE_INTEGER });
       // Crash after the provider call: never committed.
     }
 
@@ -473,6 +514,39 @@ describe("quota after a restore (P1-R5, F3)", () => {
     // step and the main-DB upsert is idempotent (MAX).
     await rb.step6();
     expect(await bucket("p1")).toMatchObject({ used: 7 });
+  });
+});
+
+describe("quota over-count bound after a restore (ChatGPT follow-up 2)", () => {
+  it("over-counts by at most the units released or unused since the checkpoint; never under-counts", async () => {
+    const policy: QuotaPolicy = { provider: "motn", hardLimit: 20, planningLimit: 20, provisionalLimit: 0, maxUnitsPerReservation: 5 };
+    const deps = { db: db(), journal: journal() };
+    const ctx = await openContext(db());
+    const restorePoint = await takeSnapshot(db());
+    const P = { key: "p1", endsAt: Number.MAX_SAFE_INTEGER };
+    // 3 units reserved, then released (no call): the checkpoint keeps 3.
+    const a = await reserve(deps, ctx, policy, "p1", 3, "normal");
+    if (!a.ok) throw new Error();
+    await release(db(), ctx, a.reservationId);
+    // 2 units actually used.
+    const b = await reserve(deps, ctx, policy, "p1", 2, "normal");
+    if (!b.ok) throw new Error();
+    await markDispatched(db(), ctx, b.reservationId, P);
+    await commit(deps, ctx, b.reservationId);
+    const realUsed = 2;
+    const released = 3;
+
+    const rb = runbook(crypto.randomUUID());
+    await rb.step1();
+    await elapseDrain();
+    await rb.step2();
+    await restoreSnapshot(db(), restorePoint);
+    await rb.step4();
+    await rb.step5();
+    await rb.step6();
+    const used = (await db().prepare(`SELECT used FROM quota_buckets WHERE period_key = 'p1'`).first<{ used: number }>())!.used;
+    expect(used).toBeGreaterThanOrEqual(realUsed);
+    expect(used - realUsed).toBeLessThanOrEqual(released);
   });
 });
 

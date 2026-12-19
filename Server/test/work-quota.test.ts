@@ -3,7 +3,7 @@ import { openContext } from "../src/db/guarded";
 import { increment } from "../src/counters";
 import { claimWork, completeWork, failWork, requestWork } from "../src/work";
 import {
-  commit, markDispatched, monthlyPeriodKey, MOTN_POLICY, reconcileFromHeader, release, reserve, settleExpired,
+  commit, markDispatched, monthlyPeriod, monthlyPeriodKey, MOTN_POLICY, reconcileFromHeader, release, reserve, settleExpired,
   type QuotaPolicy,
 } from "../src/quota";
 import { count, db, faulty, journal, setFlag, setMaintenance, useFreshDatabases } from "./helpers";
@@ -11,6 +11,8 @@ import { count, db, faulty, journal, setFlag, setMaintenance, useFreshDatabases 
 useFreshDatabases();
 
 const deps = () => ({ db: db(), journal: journal() });
+/** A period that doesn't end during the test. */
+const P1 = { key: "p1", endsAt: Number.MAX_SAFE_INTEGER };
 const bucket = (period = "p1", provider = "motn") =>
   db().prepare(`SELECT used, reserved, provisional_used, provisional_reserved FROM quota_buckets
                  WHERE provider = ? AND period_key = ?`).bind(provider, period)
@@ -112,12 +114,12 @@ describe("quota reservations (design §7.1)", () => {
     const b = await reserve(deps(), ctx, small, "p1", 3, "normal");
     const c = await reserve(deps(), ctx, small, "p1", 1, "provisional");
     if (!a.ok || !b.ok || !c.ok) throw new Error("reserve failed");
-    expect(await markDispatched(db(), ctx, a.reservationId, "p1")).toBe(true);
-    expect(await commit(db(), ctx, a.reservationId, 1)).toBe(true);
+    expect(await markDispatched(db(), ctx, a.reservationId, P1)).toBe(true);
+    expect(await commit(deps(), ctx, a.reservationId, 1)).toBe(true);
     expect(await release(db(), ctx, b.reservationId)).toBe(true);
     await db().prepare(`UPDATE quota_reservations SET expires_at = 0 WHERE id = ?`).bind(c.reservationId).run();
     expect(await settleExpired(db(), ctx)).toBe(1);
-    expect(await commit(db(), ctx, c.reservationId)).toBe(false);
+    expect(await commit(deps(), ctx, c.reservationId)).toBe(false);
     expect(await bucket()).toMatchObject({ used: 2, reserved: 0, provisional_used: 1, provisional_reserved: 0 });
   });
 
@@ -135,8 +137,8 @@ describe("quota reservations (design §7.1)", () => {
     // A reservation is charged to its own period; it can't be dispatched once
     // the cycle has moved on (F3).
     if (!late.ok) throw new Error();
-    expect(await markDispatched(db(), ctx, late.reservationId, "2027-02@15")).toBe(false);
-    expect(await markDispatched(db(), ctx, late.reservationId, feb)).toBe(true);
+    expect(await markDispatched(db(), ctx, late.reservationId, { key: "2027-02@15", endsAt: Number.MAX_SAFE_INTEGER })).toBe(false);
+    expect(await markDispatched(db(), ctx, late.reservationId, { key: feb, endsAt: Number.MAX_SAFE_INTEGER })).toBe(true);
   });
 
   it("provider header raises usage and never lowers it (P1-23)", async () => {
@@ -180,15 +182,15 @@ describe("quota reservations (design §7.1)", () => {
     if (!a.ok || !b.ok) throw new Error();
     // Released: can't be dispatched or committed.
     expect(await release(db(), ctx, a.reservationId)).toBe(true);
-    expect(await markDispatched(db(), ctx, a.reservationId, "p1")).toBe(false);
-    expect(await commit(db(), ctx, a.reservationId)).toBe(false);
+    expect(await markDispatched(db(), ctx, a.reservationId, P1)).toBe(false);
+    expect(await commit(deps(), ctx, a.reservationId)).toBe(false);
     // Dispatched once only; can't be released; commit once only.
-    expect(await commit(db(), ctx, b.reservationId)).toBe(false); // not dispatched yet
-    expect(await markDispatched(db(), ctx, b.reservationId, "p1")).toBe(true);
-    expect(await markDispatched(db(), ctx, b.reservationId, "p1")).toBe(false);
+    expect(await commit(deps(), ctx, b.reservationId)).toBe(false); // not dispatched yet
+    expect(await markDispatched(db(), ctx, b.reservationId, P1)).toBe(true);
+    expect(await markDispatched(db(), ctx, b.reservationId, P1)).toBe(false);
     expect(await release(db(), ctx, b.reservationId)).toBe(false);
-    expect(await commit(db(), ctx, b.reservationId)).toBe(true);
-    expect(await commit(db(), ctx, b.reservationId)).toBe(false);
+    expect(await commit(deps(), ctx, b.reservationId)).toBe(true);
+    expect(await commit(deps(), ctx, b.reservationId)).toBe(false);
     expect(await bucket()).toMatchObject({ used: 1, reserved: 0 });
     // Kill switch (motn_enabled is off by default).
     expect(await reserve(deps(), ctx, MOTN_POLICY, "p1", 1, "normal")).toEqual({ ok: false, reason: "provider_disabled" });
@@ -200,7 +202,7 @@ describe("quota reservations (design §7.1)", () => {
     const ctx = await openContext(db());
     const r = await reserve(deps(), ctx, small, "p1", 2, "normal");
     if (!r.ok) throw new Error();
-    await markDispatched(db(), ctx, r.reservationId, "p1");
+    await markDispatched(db(), ctx, r.reservationId, P1);
     await db().prepare(`UPDATE quota_reservations SET expires_at = 0`).run();
     expect(await settleExpired(db(), ctx)).toBe(1);
     expect(await bucket()).toMatchObject({ used: 2, reserved: 0 });
@@ -224,6 +226,51 @@ describe("quota reservations (design §7.1)", () => {
     const held = await db().prepare(`SELECT lease_owner FROM work_items`).first<{ lease_owner: string }>();
     expect(held!.lease_owner).toBe(ctx.owner);
     expect(await completeWork(db(), ctx, (await db().prepare(`SELECT id FROM work_items`).first<{ id: string }>())!.id, 0)).toBe(true);
+  });
+});
+
+describe("quota edge cases before live MotN (ChatGPT follow-up 2)", () => {
+  const small: QuotaPolicy = {
+    provider: "motn", hardLimit: 12, planningLimit: 10, provisionalLimit: 3, maxUnitsPerReservation: 5,
+  };
+
+  it("no call starts within the blackout before the period ends (database clock)", async () => {
+    const ctx = await openContext(db());
+    const r = await reserve(deps(), ctx, small, "p1", 1, "normal");
+    if (!r.ok) throw new Error();
+    const endingSoon = { key: "p1", endsAt: ctx.start + 30 * 60 * 1000 }; // 30 min left, blackout is 60
+    expect(await markDispatched(db(), ctx, r.reservationId, endingSoon)).toBe(false);
+    expect(await markDispatched(db(), ctx, r.reservationId, { key: "p1", endsAt: ctx.start + 2 * 60 * 60 * 1000 })).toBe(true);
+  });
+
+  it("monthly periods have exact bounds and refuse anchor days that some months lack", () => {
+    expect(monthlyPeriod(Date.UTC(2027, 1, 20), 28)).toEqual({
+      key: "2027-01@28", startsAt: Date.UTC(2027, 0, 28), endsAt: Date.UTC(2027, 1, 28),
+    });
+    expect(monthlyPeriod(Date.UTC(2026, 11, 31), 1).endsAt).toBe(Date.UTC(2027, 0, 1));
+    expect(() => monthlyPeriod(0, 31)).toThrow(/anchor/);
+  });
+
+  it("an overrun is charged in full, re-checkpointed, and alerted; admission then stops", async () => {
+    const ctx = await openContext(db());
+    const r = await reserve(deps(), ctx, small, "p1", 2, "normal");
+    if (!r.ok) throw new Error();
+    await markDispatched(db(), ctx, r.reservationId, P1);
+    expect(await commit(deps(), ctx, r.reservationId, 11)).toBe(true); // provider charged 11, not 2
+    expect(await bucket()).toMatchObject({ used: 11, reserved: 0 });
+    const cp = await journal().prepare(`SELECT used_high_water FROM quota_checkpoints`).first<{ used_high_water: number }>();
+    expect(cp!.used_high_water).toBe(11);
+    expect(await count(`SELECT COUNT(*) FROM alerts WHERE key = 'quota_overrun:motn' AND severity = 'warning'`)).toBe(1);
+    expect(await reserve(deps(), ctx, small, "p1", 1, "normal")).toEqual({ ok: false, reason: "quota_exhausted" });
+  });
+
+  it("an overrun to the hard limit is critical", async () => {
+    const ctx = await openContext(db());
+    const r = await reserve(deps(), ctx, small, "p1", 1, "normal");
+    if (!r.ok) throw new Error();
+    await markDispatched(db(), ctx, r.reservationId, P1);
+    await commit(deps(), ctx, r.reservationId, 12);
+    expect(await count(`SELECT COUNT(*) FROM alerts WHERE key = 'quota_overrun:motn' AND severity = 'critical'`)).toBe(1);
   });
 });
 

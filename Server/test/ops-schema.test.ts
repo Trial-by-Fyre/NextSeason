@@ -95,22 +95,27 @@ describe("retention (design §8)", () => {
     expect(await count(`SELECT COUNT(*) FROM counters`)).toBe(1);
   });
 
-  it("purges resolved journal rows after 90 days and never pending ones (P1-40, F11)", async () => {
+  it("purges resolved journal rows after 90 days; never pending or unreviewed uncertain ones (P1-40, F11)", async () => {
     const day = 86_400_000;
     const now = (await openContext(db())).start;
-    const insert = (op: string, outcome: string, resolvedAt: number | null) => journal().prepare(
-      `INSERT INTO journal (op_id, at, subject, action, payload_json, deadline, outcome, resolved_at)
-       VALUES (?, 0, ?, 'x', '{}', 0, ?, ?)`,
-    ).bind(op, op, outcome, resolvedAt);
+    const insert = (op: string, outcome: string, resolvedAt: number | null, reviewedAt: number | null = null) =>
+      journal().prepare(
+        `INSERT INTO journal (op_id, at, subject, action, payload_json, deadline, outcome, resolved_at, reviewed_at)
+         VALUES (?, 0, ?, 'x', '{}', 0, ?, ?, ?)`,
+      ).bind(op, op, outcome, resolvedAt, reviewedAt);
     await journal().batch([
       insert("old-committed", "committed", now - 91 * day),
-      insert("old-uncertain", "uncertain", now - 91 * day),
+      insert("old-uncertain-unreviewed", "uncertain", now - 400 * day),
+      insert("old-uncertain-reviewed-recently", "uncertain", now - 400 * day, now - 10 * day),
+      insert("old-uncertain-reviewed-long-ago", "uncertain", now - 400 * day, now - 91 * day),
       insert("recent", "failed", now - 89 * day),
       insert("pending", "pending", null),
     ]);
     expect(await purgeJournal(journal(), 1)).toBe(2);
     const left = await journal().prepare(`SELECT op_id FROM journal ORDER BY op_id`).all<{ op_id: string }>();
-    expect(left.results.map((r) => r.op_id)).toEqual(["pending", "recent"]);
+    expect(left.results.map((r) => r.op_id)).toEqual([
+      "old-uncertain-reviewed-recently", "old-uncertain-unreviewed", "pending", "recent",
+    ]);
   });
 
   it("folds old completed deliveries into compact summaries", async () => {
@@ -200,7 +205,8 @@ describe("schema (design §9)", () => {
       ["counters purge", `SELECT rowid FROM counters WHERE window_start < 0 LIMIT 500`],
       ["journal subject busy", `SELECT 1 FROM journal WHERE subject = 's' AND outcome = 'pending' LIMIT 1`],
       ["journal replay list", `SELECT seq FROM journal INDEXED BY journal_at WHERE outcome IN ('committed','uncertain') AND at >= 0 ORDER BY seq`],
-      ["journal purge", `SELECT seq FROM journal WHERE outcome <> 'pending' AND resolved_at < 0 LIMIT 500`],
+      ["journal purge", `SELECT seq FROM journal WHERE outcome IN ('committed','failed') AND resolved_at < 0 LIMIT 500`],
+      ["journal purge reviewed", `SELECT seq FROM journal WHERE outcome = 'uncertain' AND reviewed_at < 0 LIMIT 500`],
       ["event by key", `SELECT seq FROM events WHERE event_key = 'k'`],
       ["deliveries purge", `SELECT id FROM deliveries WHERE state IN ('accepted','failed','suppressed','expired') AND updated_at < 0 LIMIT 500`],
       ["attempts purge", `SELECT id FROM delivery_attempts WHERE started_at < 0 LIMIT 500`],

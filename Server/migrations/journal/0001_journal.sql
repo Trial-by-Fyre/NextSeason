@@ -29,11 +29,17 @@ CREATE TABLE journal (
   deadline INTEGER NOT NULL,       -- writer's main-batch deadline (DB clock, ms)
   -- uncertain: pending when a restore outside the runbook was detected (§2.7)
   outcome TEXT NOT NULL CHECK (outcome IN ('pending','committed','failed','uncertain')),
-  resolved_at INTEGER
+  resolved_at INTEGER,
+  -- uncertain rows only: the owner's review (ChatGPT follow-up 1). Retention
+  -- starts here, never at detection.
+  reviewed_at INTEGER,
+  review_resolution TEXT CHECK (review_resolution IN ('applied','not_applied')),
+  CHECK (outcome = 'uncertain' OR reviewed_at IS NULL)
 ) STRICT;
 CREATE INDEX journal_pending ON journal (deadline) WHERE outcome = 'pending';
 CREATE INDEX journal_subject_pending ON journal (subject) WHERE outcome = 'pending';
-CREATE INDEX journal_resolved ON journal (resolved_at) WHERE outcome <> 'pending';
+CREATE INDEX journal_resolved ON journal (resolved_at) WHERE outcome IN ('committed','failed');
+CREATE INDEX journal_reviewed ON journal (reviewed_at) WHERE outcome = 'uncertain';
 CREATE INDEX journal_at ON journal (at) WHERE outcome IN ('committed','uncertain');
 
 CREATE TABLE quota_checkpoints (

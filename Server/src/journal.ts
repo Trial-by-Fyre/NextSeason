@@ -253,8 +253,9 @@ export async function replayOperation(
   return (outcome.results[0]?.meta.changes ?? 0) > 0 ? "applied" : "skipped";
 }
 
-/** Journal retention (F11): resolved rows 90 days after resolution, in
- *  bounded batches. Pending rows are never purged. */
+/** Journal retention (F11): committed and failed rows 90 days after
+ *  resolution; uncertain rows 90 days after the owner's review, never before.
+ *  Pending rows are never purged. Bounded batches. */
 export const JOURNAL_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 export async function purgeJournal(journal: D1Database, limit = 500, maxRounds = 20): Promise<number> {
   const flags = await readJournalFlagsUncached(journal);
@@ -264,7 +265,12 @@ export async function purgeJournal(journal: D1Database, limit = 500, maxRounds =
     const result = await journal
       .prepare(
         `DELETE FROM journal WHERE seq IN (
-           SELECT seq FROM journal WHERE outcome <> 'pending' AND resolved_at < ${NOW_MS} - ?1 LIMIT ?2)
+           SELECT seq FROM (
+             SELECT seq FROM journal WHERE outcome IN ('committed','failed') AND resolved_at < ${NOW_MS} - ?1 LIMIT ?2)
+           UNION ALL
+           SELECT seq FROM (
+             SELECT seq FROM journal WHERE outcome = 'uncertain' AND reviewed_at < ${NOW_MS} - ?1 LIMIT ?2)
+           LIMIT ?2)
            AND ${gate.replace("?", "?3")}`,
       )
       .bind(JOURNAL_RETENTION_MS, limit, flags.journalFence)

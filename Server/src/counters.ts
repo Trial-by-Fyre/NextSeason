@@ -1,0 +1,53 @@
+// Global counters for rate and workload limits (design §7.2, spec §8). An
+// increment is refused at the limit in the same statement, so concurrent
+// increments admit exactly `limit`.
+
+import { guardedBatch, type WriteContext } from "./db/guarded";
+import { NOW_MS } from "./db/sql";
+
+export type CounterResult = { admitted: true } | { admitted: false; retryAfterS: number };
+
+export async function increment(
+  db: D1Database,
+  ctx: WriteContext,
+  name: string,
+  windowMs: number,
+  limit: number,
+): Promise<CounterResult> {
+  const window = `(${NOW_MS} / ${windowMs}) * ${windowMs}`;
+  const outcome = await guardedBatch(db, ctx, (g) => [
+    db.prepare(
+      `INSERT INTO counters (name, window_start, count)
+       SELECT ?1, ${window}, 1 WHERE ?2 > 0 AND ${g.where}
+       ON CONFLICT (name, window_start) DO UPDATE SET count = count + 1
+       WHERE counters.count < ?2
+       RETURNING window_start`,
+    ).bind(name, limit),
+  ]);
+  if (outcome.ok && outcome.results[0]!.meta.changes > 0) return { admitted: true };
+  const now = await db.prepare(`SELECT ${NOW_MS} AS now`).first<{ now: number }>();
+  const remaining = windowMs - ((now?.now ?? 0) % windowMs);
+  return { admitted: false, retryAfterS: Math.ceil(remaining / 1000) };
+}
+
+/** Per-IP limits use the Workers Rate Limiting binding: approximate and per
+ *  location, so never the only control (spec §8). IPv6 is keyed on the /64. */
+export function rateLimitKey(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const groups = expandIPv6(ip);
+  return groups.slice(0, 4).join(":") + "::/64";
+}
+
+function expandIPv6(ip: string): string[] {
+  const [head, tail] = ip.split("::") as [string, string | undefined];
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const fill = tail === undefined ? [] : Array(8 - h.length - t.length).fill("0");
+  return [...h, ...fill, ...t].map((g) => g.toLowerCase().replace(/^0+(?=.)/, ""));
+}
+
+export async function perIpAllowed(limiter: RateLimit | undefined, ip: string): Promise<boolean> {
+  if (!limiter) return true;
+  const { success } = await limiter.limit({ key: rateLimitKey(ip) });
+  return success;
+}

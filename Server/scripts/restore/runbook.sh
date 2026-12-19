@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Main-database restore runbook (Phase 1 design §2.6, spec §2.8). This is the
+# ONLY supported way to restore the main database (F1).
+# Owner-run only. Every step writes to REMOTE resources: run it only as part of
+# an approved restore. Each step first checks, read-only, that the journal is
+# at the previous step for this restore ID; its SQL is gated on the step too.
+# Repeating a completed step changes nothing.
+#
+# Usage: scripts/restore/runbook.sh <dev|beta|prod> <step> <restore-id> [args]
+#   1                          maintenance on, fences, pause queues, start the drain clock
+#   2 <bookmark>               after the 11-min drain and resolver: Time Travel restore
+#   2 <bookmark> --already-restored
+#                              restore happened outside the runbook (canary alert):
+#                              record it, mark pending journal rows uncertain
+#   3                          re-apply main migrations if the restored schema is older
+#   4 <restore-point-ms>       list journal rows to replay (#25 replays with replayOperation)
+#   4 <restore-point-ms> --replayed
+#                              confirm the replay is done; only then is step 4 recorded
+#   5                          new epoch, fence and epoch mirror (also the abort path from 1)
+#   6                          quota from checkpoints; reset restore-detection marks
+#   7                          requeue in-flight outbox rows, resume queues, maintenance off
+set -euo pipefail
+
+env_name=${1:?backend}; step=${2:?step}; restore_id=${3:?restore id}
+case "$env_name" in dev|beta|prod) ;; *) echo "unknown backend" >&2; exit 2 ;; esac
+[[ "$restore_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+  { echo "restore id must be a lowercase UUID" >&2; exit 2; }
+
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../.."
+env_flag=(); [[ "$env_name" == dev ]] || env_flag=(--env "$env_name")
+main="nextseason-$env_name-main"; journal="nextseason-$env_name-journal"
+queue="nextseason-$env_name-dispatch"
+# ${arr[@]+...} keeps macOS bash 3.2 happy with an empty array under set -u (L1).
+wr() { npx wrangler "$@" ${env_flag[@]+"${env_flag[@]}"}; }
+rand() { openssl rand -hex 16; }
+
+render() { # file key=value...
+  local sql; sql=$(cat "$here/sql/$1"); shift
+  for pair in "$@"; do sql=${sql//\{\{${pair%%=*}\}\}/${pair#*=}}; done
+  printf '%s' "$sql"
+}
+d1() { # database sql
+  wr d1 execute "$1" --remote --json --command "$2"
+}
+# Last statement's first row, field $2, from wrangler's --json output.
+field() {
+  node -e 'const o = JSON.parse(process.argv[1]); const r = o[o.length - 1]?.results?.[0] ?? {};
+    const v = r[process.argv[2]]; process.stdout.write(v === undefined || v === null ? "" : String(v));' "$1" "$2"
+}
+refuse() { echo "Refused: $1" >&2; [[ -n "${2:-}" ]] && echo "$2" >&2; exit 1; }
+expect_step() { # json expected
+  [[ "$(field "$1" runbook_step)" == "$2" ]] || refuse "runbook is not at step $2." "$1"
+}
+# Read-only check before any write (M4): the journal is at one of the given
+# steps for this restore ID.
+require_step() { # allowed-steps...
+  local out at id; out=$(d1 "$journal" "$(cat "$here/sql/check-step.sql")")
+  at=$(field "$out" runbook_step); id=$(field "$out" runbook_restore_id)
+  [[ "$id" == "$restore_id" ]] || refuse "the open runbook is '${id:-none}', not $restore_id."
+  for s in "$@"; do [[ "$at" == "$s" ]] && return 0; done
+  refuse "runbook is at step $at; step $step needs step ${*// / or }."
+}
+
+case "$step" in
+  1)
+    out=$(d1 "$journal" "$(render step1-journal.sql journal_fence="$(rand)" restore_id="$restore_id")")
+    expect_step "$out" 1
+    [[ "$(field "$out" runbook_restore_id)" == "$restore_id" ]] || refuse "another runbook is open."
+    wr queues pause-delivery "$queue"; wr queues pause-delivery "$queue-dlq"
+    d1 "$main" "$(render step1-main.sql fence="$(rand)")" >/dev/null
+    out=$(d1 "$journal" "$(render step1b-journal.sql restore_id="$restore_id")"); expect_step "$out" 1
+    echo "Maintenance on. Step 2 is refused until 11 minutes from now and until no journal row is pending."
+    ;;
+  2)
+    bookmark=${4:?bookmark}
+    [[ "$bookmark" =~ ^[0-9a-f-]{16,128}$ ]] || { echo "bookmark looks wrong" >&2; exit 2; } # L2
+    require_step 1
+    if [[ "${5:-}" == "--already-restored" ]]; then
+      out=$(d1 "$journal" "$(render step2-already-restored-journal.sql bookmark="$bookmark" restore_id="$restore_id")")
+      expect_step "$out" 2
+      echo "Recorded. Pending journal rows are now 'uncertain'; review them at step 4."
+    else
+      out=$(d1 "$journal" "$(render step2-journal.sql bookmark="$bookmark" restore_id="$restore_id")")
+      expect_step "$out" 2 # refused before the drain or while rows are pending
+      wr d1 time-travel restore "$main" --bookmark="$bookmark" ||
+        refuse "the Time Travel call failed. Retry it with: $0 $env_name 2r $restore_id $bookmark"
+    fi
+    ;;
+  2r) # retry only the Time Travel call after a failed step 2
+    bookmark=${4:?bookmark}
+    [[ "$bookmark" =~ ^[0-9a-f-]{16,128}$ ]] || { echo "bookmark looks wrong" >&2; exit 2; }
+    require_step 2
+    out=$(d1 "$journal" "$(cat "$here/sql/check-step.sql")")
+    [[ "$(field "$out" runbook_bookmark)" == "$bookmark" ]] || refuse "step 2 recorded a different bookmark."
+    wr d1 time-travel restore "$main" --bookmark="$bookmark"
+    ;;
+  3)
+    require_step 2
+    wr d1 migrations apply "$main" --remote
+    d1 "$journal" "UPDATE flags SET runbook_step = 3 WHERE id = 1 AND runbook_step = 2 AND runbook_restore_id = '$restore_id'" >/dev/null
+    ;;
+  4)
+    point=${4:?restore point in ms}; [[ "$point" =~ ^[0-9]{10,16}$ ]] || { echo "bad restore point" >&2; exit 2; }
+    require_step 2 3
+    if [[ "${5:-}" != "--replayed" ]]; then
+      d1 "$journal" "$(render step4-list-replay.sql restore_point_ms="$point")"
+      echo "Replay the rows above, in seq order, with the #25 handlers (replayOperation)."
+      echo "Then confirm with: $0 $env_name 4 $restore_id $point --replayed"
+      exit 0
+    fi
+    out=$(d1 "$journal" "$(render step4-journal.sql restore_id="$restore_id")"); expect_step "$out" 4
+    ;;
+  5)
+    require_step 1 4 5
+    out=$(d1 "$journal" "$(render step5-journal.sql restore_id="$restore_id")"); expect_step "$out" 5
+    epoch=$(field "$out" event_epoch); [[ "$epoch" =~ ^[0-9]+$ ]] || refuse "bad epoch" "$out" # L2
+    d1 "$main" "$(render step5-main.sql fence="$(rand)" epoch="$epoch")" >/dev/null
+    ;;
+  6)
+    require_step 5
+    cps=$(d1 "$journal" "SELECT provider, period_key, used_high_water, provisional_high_water, hard_limit, planning_limit, provisional_limit FROM quota_checkpoints")
+    checkpoints=$(node "$here/checkpoints.mjs" "$cps")
+    [[ -n "$checkpoints" ]] || refuse "could not build the checkpoint query" "$cps"
+    out=$(d1 "$main" "$(render step6-main.sql checkpoints="$checkpoints")")
+    seq=$(field "$out" events_seq)
+    canary=$(node -e 'const o = JSON.parse(process.argv[1]); process.stdout.write(String(o[o.length - 2]?.results?.[0]?.canary ?? ""))' "$out")
+    [[ "$canary" =~ ^[0-9]+$ && "$seq" =~ ^[0-9]+$ ]] || refuse "unexpected step 6 output" "$out" # L2
+    out=$(d1 "$journal" "$(render step6-journal.sql canary="$canary" events_seq="$seq" restore_id="$restore_id")")
+    expect_step "$out" 6
+    ;;
+  7)
+    require_step 6
+    d1 "$main" "$(render step7-main.sql)" >/dev/null
+    wr queues resume-delivery "$queue"; wr queues resume-delivery "$queue-dlq"
+    out=$(d1 "$journal" "$(render step7-journal.sql restore_id="$restore_id")"); expect_step "$out" 0
+    echo "Maintenance off."
+    ;;
+  *) echo "unknown step" >&2; exit 2 ;;
+esac

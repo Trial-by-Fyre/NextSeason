@@ -1,0 +1,136 @@
+// Heartbeats, deduplicated alerts and usage metering (design §8).
+
+import { guardedBatch, type WriteContext } from "./db/guarded";
+import { NOW_MS } from "./db/sql";
+import { log } from "./log";
+
+export type Severity = "info" | "warning" | "critical";
+
+/** Opens or bumps an alert. Best-effort: a fenced context just logs. */
+export async function raiseAlert(
+  db: D1Database,
+  ctx: WriteContext,
+  key: string,
+  severity: Severity,
+): Promise<void> {
+  log("alert", { key, severity });
+  await guardedBatch(db, ctx, (g) => [
+    db.prepare(
+      `INSERT INTO alerts (key, severity, first_at, last_at, count, state)
+       SELECT ?1, ?2, ${NOW_MS}, ${NOW_MS}, 1, 'open' WHERE ${g.where}
+       ON CONFLICT (key) DO UPDATE SET
+         last_at = excluded.last_at,
+         count = CASE WHEN alerts.state = 'open' THEN alerts.count + 1 ELSE 1 END,
+         first_at = CASE WHEN alerts.state = 'open' THEN alerts.first_at ELSE excluded.first_at END,
+         severity = excluded.severity, state = 'open', resolved_at = NULL`,
+    ).bind(key, severity),
+  ]);
+}
+
+export async function resolveAlert(db: D1Database, ctx: WriteContext, key: string): Promise<void> {
+  await guardedBatch(db, ctx, (g) => [
+    db.prepare(
+      `UPDATE alerts SET state = 'resolved', resolved_at = ${NOW_MS}
+        WHERE key = ? AND state = 'open' AND ${g.where}`,
+    ).bind(key),
+  ]);
+}
+
+export async function heartbeatStart(db: D1Database, ctx: WriteContext, name: string, intervalMs: number) {
+  await guardedBatch(db, ctx, (g) => [
+    db.prepare(
+      `INSERT INTO heartbeats (name, interval_ms, last_started_at, runs)
+       SELECT ?1, ?2, ${NOW_MS}, 1 WHERE ${g.where}
+       ON CONFLICT (name) DO UPDATE SET interval_ms = excluded.interval_ms,
+         last_started_at = excluded.last_started_at, runs = heartbeats.runs + 1`,
+    ).bind(name, intervalMs),
+  ]);
+}
+
+export async function heartbeatFinish(
+  db: D1Database,
+  ctx: WriteContext,
+  name: string,
+  errorCode?: string,
+) {
+  await guardedBatch(db, ctx, (g) => [
+    errorCode
+      ? db.prepare(
+          `UPDATE heartbeats SET last_error_at = ${NOW_MS}, last_error_code = ? WHERE name = ? AND ${g.where}`,
+        ).bind(errorCode, name)
+      : db.prepare(
+          `UPDATE heartbeats SET last_success_at = ${NOW_MS} WHERE name = ? AND ${g.where}`,
+        ).bind(name),
+  ]);
+}
+
+/** Consumer heartbeat names; written once per queue batch. */
+export const CONSUMER_HEARTBEATS = ["consumer", "dlq_consumer"];
+/** Work counts as waiting for a consumer once it has been enqueued this long. */
+const CONSUMER_WAIT_MS = 15 * 60 * 1000;
+const ENQUEUED_EXPECTATION_MS = 3 * 60 * 60 * 1000;
+
+/**
+ * Alerts once per stale heartbeat (deduplicated). Quiet during maintenance
+ * (L13), for dispatch while it is disabled, and for consumers unless work is
+ * waiting for them: an idle consumer is not a failure (F10).
+ */
+export async function watchdog(
+  db: D1Database,
+  ctx: WriteContext,
+  options: { maintenance: boolean; dispatchEnabled: boolean },
+): Promise<string[]> {
+  if (options.maintenance) return [];
+  const { results } = await db
+    .prepare(
+      `SELECT name FROM heartbeats
+        WHERE COALESCE(last_success_at, 0) + 3 * interval_ms < ${NOW_MS}`,
+    )
+    .all<{ name: string }>();
+  let names = results.map((r) => r.name);
+  if (!options.dispatchEnabled) names = names.filter((n) => n !== "dispatch");
+  if (names.some((n) => CONSUMER_HEARTBEATS.includes(n))) {
+    // Enqueued rows carry expected_by = enqueued_at + 3 h (outbox_inflight index).
+    const waiting = await db
+      .prepare(`SELECT 1 AS w FROM outbox WHERE state = 'enqueued' AND expected_by < ${NOW_MS} + ? LIMIT 1`)
+      .bind(ENQUEUED_EXPECTATION_MS - CONSUMER_WAIT_MS)
+      .first<{ w: number }>();
+    if (!waiting) names = names.filter((n) => !CONSUMER_HEARTBEATS.includes(n));
+  }
+  for (const name of names) await raiseAlert(db, ctx, `heartbeat_stale:${name}`, "warning");
+  return names;
+}
+
+export interface UsageDelta {
+  invocations?: number;
+  queueMessages?: number;
+  providerCalls?: number;
+}
+
+/** One upsert per invocation with the D1 rows it used (design §8). */
+export async function flushUsage(
+  db: D1Database,
+  ctx: WriteContext,
+  component: string,
+  delta: UsageDelta = {},
+): Promise<void> {
+  const { rowsRead, rowsWritten } = ctx.usage;
+  await guardedBatch(db, ctx, (g) => [
+    db.prepare(
+      `INSERT INTO usage_daily (day, component, invocations, d1_rows_read, d1_rows_written,
+         queue_messages, provider_calls)
+       SELECT date(${NOW_MS} / 1000, 'unixepoch'), ?1, ?2, ?3, ?4, ?5, ?6 WHERE ${g.where}
+       ON CONFLICT (day, component) DO UPDATE SET
+         invocations = invocations + excluded.invocations,
+         d1_rows_read = d1_rows_read + excluded.d1_rows_read,
+         d1_rows_written = d1_rows_written + excluded.d1_rows_written,
+         queue_messages = queue_messages + excluded.queue_messages,
+         provider_calls = provider_calls + excluded.provider_calls`,
+    ).bind(
+      component, delta.invocations ?? 1, rowsRead, rowsWritten,
+      delta.queueMessages ?? 0, delta.providerCalls ?? 0,
+    ),
+  ]);
+  ctx.usage.rowsRead = 0;
+  ctx.usage.rowsWritten = 0;
+}

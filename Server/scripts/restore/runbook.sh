@@ -35,7 +35,9 @@ env_flag=(); [[ "$env_name" == dev ]] || env_flag=(--env "$env_name")
 main="nextseason-$env_name-main"; journal="nextseason-$env_name-journal"
 queue="nextseason-$env_name-dispatch"
 # ${arr[@]+...} keeps macOS bash 3.2 happy with an empty array under set -u (L1).
-wr() { npx wrangler "$@" ${env_flag[@]+"${env_flag[@]}"}; }
+# WRANGLER_CONFIG (optional, no spaces) selects another config file; the
+# hosted validation uses it for its throwaway resources.
+wr() { npx wrangler "$@" ${env_flag[@]+"${env_flag[@]}"} ${WRANGLER_CONFIG:+--config "$WRANGLER_CONFIG"}; }
 rand() { openssl rand -hex 16; }
 
 render() { # file key=value...

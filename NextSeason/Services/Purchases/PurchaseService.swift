@@ -284,10 +284,13 @@ final class PurchaseService {
         expirationRecheckTask?.cancel()
     }
 
-    /// Production StoreKit-backed service.
-    convenience init() {
+    /// Production StoreKit-backed service. `decorate` can wrap the live client to
+    /// observe it; by default the client is used as is.
+    convenience init(
+        decorate: (any PurchaseStoreClient) -> any PurchaseStoreClient = { $0 }
+    ) {
         self.init(
-            store: StoreKitPurchaseStoreClient(),
+            store: decorate(StoreKitPurchaseStoreClient()),
             complimentaryGrantEligibility: { await TemporaryBetaPlusGrant.isEligible() }
         )
         // Xcode-run testing aid: start this process with the override already on,

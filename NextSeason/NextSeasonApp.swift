@@ -9,8 +9,7 @@ import SwiftUI
 /// App entry: bootstraps `AppCompositionRoot` when the watchlist store opens,
 /// or shows `PersistenceRecoveryView` so a damaged store or crash loop can be
 /// recovered instead of crashing. Hosts `AppRootView` for scene-phase refresh
-/// and watchlist undo.
-@main
+/// and watchlist undo. Launched by `NextSeasonMain`.
 struct NextSeasonApp: App {
     @State private var launchState: AppLaunchState
     @State private var navigationCoordinator: AppNavigationCoordinator
@@ -47,7 +46,8 @@ struct NextSeasonApp: App {
                         await composition.refreshShowIDMappingIfNeeded()
                     },
                     reviewPromptCoordinator: composition.reviewPromptCoordinator,
-                    accessReconciler: composition.watchlistAccessReconciler
+                    accessReconciler: composition.watchlistAccessReconciler,
+                    backendRuntime: composition.backendRuntime
                 )
                 .environment(\.watchlistRepository, composition.watchlistRepository)
                 .environment(\.showIDMapping, composition.showIDMapping)
@@ -61,6 +61,9 @@ struct NextSeasonApp: App {
                 .modelContainer(composition.modelContainer)
                 .task {
                     await composition.purchaseService.start()
+                }
+                .task {
+                    await composition.backendRuntime?.observeNetworkRecovery()
                 }
                 .task {
                     guard let flow = ProfileFlowConfiguration.activeFlow else { return }
@@ -109,6 +112,8 @@ private struct AppRootView: View {
     let reviewPromptCoordinator: ReviewPromptCoordinator
     /// Pauses / resumes saved shows when confirmed Plus access changes.
     let accessReconciler: WatchlistAccessReconciler
+    /// V2 backend sync; `nil` while the feature is off.
+    let backendRuntime: BackendRuntime?
 
     var body: some View {
         ContentView(
@@ -178,6 +183,7 @@ private struct AppRootView: View {
 
             guard phase == .active, previousPhase != .active else { return }
             AppDiagnosticsLogger.breadcrumb("foreground_refresh_scheduled")
+            backendRuntime?.didBecomeActive()
             Task {
                 AppDiagnosticsLogger.logTaskStart("foreground_watchlist_refresh")
                 await refreshService.refreshAllIfNeeded {

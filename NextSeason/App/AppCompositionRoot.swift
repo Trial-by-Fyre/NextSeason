@@ -51,6 +51,8 @@ struct AppCompositionRoot {
     let reviewPromptCoordinator: ReviewPromptCoordinator
     /// Pauses / resumes saved shows to match confirmed Plus access.
     let watchlistAccessReconciler: WatchlistAccessReconciler
+    /// V2 backend registration and sync; `nil` unless `V2BackendEnabled` is on.
+    let backendRuntime: BackendRuntime?
 
     init() throws {
         // DEBUG recovery fixture only; a no-op otherwise.
@@ -67,6 +69,7 @@ struct AppCompositionRoot {
         theTVDB = TheTVDBClient()
 
         let repository: any WatchlistRepository
+        let backend: BackendRuntime?
         if UITestingConfiguration.isEnabled {
             // XCUITest: in-memory store + repository so runs stay isolated and don't
             // touch the developer's on-device watchlist. Purchases are stubbed as
@@ -78,6 +81,7 @@ struct AppCompositionRoot {
             showIDMapping = InMemoryShowIDMapping(map: [371980: 44933])
             isLocalShowIDMappingAvailable = true
             showIDMappingRefresh = nil
+            backend = nil
             // Never inherit a downgrade alert flag from an earlier simulator run.
             UserDefaults.standard.removeObject(
                 forKey: WatchlistAccessReconciler.pausedAlertPendingKey)
@@ -98,10 +102,18 @@ struct AppCompositionRoot {
             )
             // Same defaults as `WatchlistRefreshService`, so the refresh sees
             // repair marks the repository records.
-            repository = SwiftDataWatchlistRepository(
+            let store = SwiftDataWatchlistRepository(
                 context: ModelContext(modelContainer),
                 rowMarks: WatchlistRowMarks(userDefaults: watchlistDefaults),
                 analytics: analyticsService)
+            let runtime = BackendRuntime.makeIfEnabled(repository: store)
+            backend = runtime
+            if let runtime {
+                repository = ChangeReportingWatchlistRepository(
+                    base: store, didChange: { runtime.watchlistDidChange() })
+            } else {
+                repository = store
+            }
             // Mapping already retries from the bundled baseline. If that still
             // fails, keep an empty in-memory map for export/reverse lookup but
             // mark Search unavailable so results are not mislabeled as misses.
@@ -122,9 +134,17 @@ struct AppCompositionRoot {
                 isLocalShowIDMappingAvailable = false
                 showIDMappingRefresh = nil
             }
-            purchaseService = PurchaseService()
+            if let runtime {
+                purchaseService = PurchaseService(decorate: { client in
+                    ChangeReportingPurchaseStoreClient(
+                        base: client, didChange: { runtime.entitlementsDidChange() })
+                })
+            } else {
+                purchaseService = PurchaseService()
+            }
         }
 
+        backendRuntime = backend
         watchlistRepository = repository
         refreshService = WatchlistRefreshService(
             tvMaze: tvMaze,

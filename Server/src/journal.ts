@@ -56,7 +56,14 @@ export interface JournalEntry {
   credentialGeneration?: number;
 }
 
-export type JournalRefusal = "journal_refused" | "subject_busy";
+export type JournalRefusal = "journal_refused" | "subject_busy" | "superseded" | "duplicate_op";
+
+export interface BeginOptions {
+  /** Review submissions (F10, R3): refuse if a committed row on `subject`
+   *  has a higher seq than the reviewed one. Checked in the same statement as
+   *  the insert, so the pending row then locks the subject. */
+  notAfter?: { subject: string; seq: number };
+}
 
 /** Step 1 of the write order: insert a pending row carrying the operation ID
  *  and the writer's deadline. Refused while the same subject has a pending
@@ -67,47 +74,106 @@ export async function journalBegin(
   journalFence: string,
   opId: string,
   entry: JournalEntry,
+  options: BeginOptions = {},
 ): Promise<{ ok: true; seq: number } | { ok: false; reason: JournalRefusal }> {
-  const row = await journal
-    .prepare(
-      `INSERT INTO journal (op_id, at, subject, action, payload_json, credential_generation, deadline, outcome)
-       SELECT ?1, ${NOW_MS}, ?2, ?3, ?4, ?5, ?6, 'pending'
-        WHERE ${gate.replace("?", "?7")}
-          AND NOT EXISTS (SELECT 1 FROM journal WHERE subject = ?2 AND outcome = 'pending')
-       RETURNING seq`,
-    )
-    .bind(
-      opId,
-      entry.subject,
-      entry.action,
-      JSON.stringify(entry.payload),
-      entry.credentialGeneration ?? null,
-      ctx.deadline,
-      journalFence,
-    )
-    .first<{ seq: number }>();
-  if (row) return { ok: true, seq: row.seq };
-  const busy = await journal
-    .prepare(`SELECT 1 AS busy FROM journal WHERE subject = ? AND outcome = 'pending' LIMIT 1`)
-    .bind(entry.subject)
-    .first<{ busy: number }>();
-  return { ok: false, reason: busy ? "subject_busy" : "journal_refused" };
+  const begun = await journalBeginMany(journal, ctx, journalFence, [{ opId, entry }], options);
+  return begun.ok ? { ok: true, seq: begun.seqs[0]! } : begun;
 }
 
-/** Step 3: resolve this writer's own row. Never touches a row already
- *  resolved by the resolver. Returns false when it changed nothing. */
+/**
+ * Several pending rows in one journal batch (R1): one row and op_id per
+ * affected subject. Every insert carries the same condition (no pending row
+ * on any of the subjects except this batch's own), so the rows are inserted
+ * all together or not at all.
+ */
+export async function journalBeginMany(
+  journal: D1Database,
+  ctx: WriteContext,
+  journalFence: string,
+  items: { opId: string; entry: JournalEntry }[],
+  options: BeginOptions = {},
+): Promise<{ ok: true; seqs: number[] } | { ok: false; reason: JournalRefusal }> {
+  if (items.length === 0) throw new Error("journalBeginMany needs at least one entry");
+  const subjects = JSON.stringify(items.map((i) => i.entry.subject));
+  const ops = JSON.stringify(items.map((i) => i.opId));
+  const notAfter = options.notAfter
+    ? `AND NOT EXISTS (SELECT 1 FROM journal WHERE subject = ?10 AND outcome = 'committed' AND seq > ?11)`
+    : "";
+  const statements = items.map(({ opId, entry }) =>
+    journal
+      .prepare(
+        `INSERT INTO journal (op_id, at, subject, action, payload_json, credential_generation, deadline, outcome)
+         SELECT ?1, ${NOW_MS}, ?2, ?3, ?4, ?5, ?6, 'pending'
+          WHERE ${gate.replace("?", "?7")}
+            AND NOT EXISTS (SELECT 1 FROM journal
+                 WHERE subject IN (SELECT value FROM json_each(?8)) AND outcome = 'pending'
+                   AND op_id NOT IN (SELECT value FROM json_each(?9)))
+            ${notAfter}
+         ON CONFLICT (op_id) DO NOTHING
+         RETURNING seq`,
+      )
+      .bind(
+        opId, entry.subject, entry.action, JSON.stringify(entry.payload),
+        entry.credentialGeneration ?? null, ctx.deadline, journalFence, subjects, ops,
+        ...(options.notAfter ? [options.notAfter.subject, options.notAfter.seq] : []),
+      ),
+  );
+  const results = await journal.batch<{ seq: number }>(statements);
+  const seqs = results.map((r) => r.results[0]?.seq);
+  if (seqs.every((s) => s !== undefined)) return { ok: true, seqs: seqs as number[] };
+  // Not all inserted. Undo any that were (can only happen with a duplicate
+  // op_id among other entries), then classify.
+  const inserted = seqs.filter((s): s is number => s !== undefined);
+  if (inserted.length > 0) {
+    await journal.prepare(
+      `UPDATE journal SET outcome = 'failed', resolved_at = ${NOW_MS}
+        WHERE seq IN (SELECT value FROM json_each(?)) AND outcome = 'pending'`,
+    ).bind(JSON.stringify(inserted)).run();
+  }
+  return { ok: false, reason: await classifyRefusal(journal, items, options) };
+}
+
+async function classifyRefusal(
+  journal: D1Database,
+  items: { opId: string; entry: JournalEntry }[],
+  options: BeginOptions,
+): Promise<JournalRefusal> {
+  const dup = await journal.prepare(
+    `SELECT 1 AS d FROM journal WHERE op_id IN (SELECT value FROM json_each(?)) LIMIT 1`,
+  ).bind(JSON.stringify(items.map((i) => i.opId))).first();
+  if (dup) return "duplicate_op";
+  const busy = await journal
+    .prepare(`SELECT 1 AS busy FROM journal
+               WHERE subject IN (SELECT value FROM json_each(?)) AND outcome = 'pending' LIMIT 1`)
+    .bind(JSON.stringify(items.map((i) => i.entry.subject)))
+    .first<{ busy: number }>();
+  if (busy) return "subject_busy";
+  if (options.notAfter) {
+    const later = await journal.prepare(
+      `SELECT 1 AS l FROM journal WHERE subject = ? AND outcome = 'committed' AND seq > ? LIMIT 1`,
+    ).bind(options.notAfter.subject, options.notAfter.seq).first();
+    if (later) return "superseded";
+  }
+  return "journal_refused";
+}
+
+/** Step 3: resolve this writer's own rows. Never touches a row already
+ *  resolved by the resolver. Returns false when it changed nothing. A
+ *  committed row records when it was applied (F3). */
 export async function journalFinish(
   journal: D1Database,
-  seq: number,
+  seq: number | number[],
   outcome: "committed" | "failed",
   journalFence: string,
 ): Promise<boolean> {
+  const seqs = Array.isArray(seq) ? seq : [seq];
   const result = await journal
     .prepare(
-      `UPDATE journal SET outcome = ?, resolved_at = ${NOW_MS}
-        WHERE seq = ? AND outcome = 'pending' AND ${gate}`,
+      `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS},
+              last_applied_at = CASE WHEN ?1 = 'committed' THEN ${NOW_MS} ELSE last_applied_at END
+        WHERE seq IN (SELECT value FROM json_each(?2)) AND outcome = 'pending' AND ${gate.replace("?", "?3")}`,
     )
-    .bind(outcome, seq, journalFence)
+    .bind(outcome, JSON.stringify(seqs), journalFence)
     .run();
   return result.meta.changes > 0;
 }
@@ -121,46 +187,69 @@ function securityOpStatement(db: D1Database, guard: Guard, opId: string, entry: 
 }
 
 export type JournaledOutcome =
-  | (BatchOutcome & { opId: string })
+  | (BatchOutcome & { opId: string; opIds: string[] })
   | { ok: false; reason: JournalRefusal };
 
+export interface JournaledOptions extends BeginOptions {
+  installation?: InstallationGuard;
+  /** The journal fence captured when the request opened its contexts (F2).
+   *  When omitted it is read now (Phase 1 behavior). */
+  journalFence?: string;
+  /** Operation IDs fixed in advance (owner requests, R3), one per entry. */
+  opIds?: string[];
+}
+
 /**
- * The whole write order (spec §2.8, design §2.7): pending row, then one main
- * guarded batch that applies the mutation and records its operation ID, then
- * resolve. Only then may the caller acknowledge the client.
+ * The whole write order (spec §2.8, design §2.7): pending rows, then one main
+ * guarded batch that applies the mutation and records every operation ID,
+ * then resolve. Only then may the caller acknowledge the client. `build`
+ * receives the op IDs so effects can self-record (Phase 2 §4.1).
  */
 export async function runJournaled(
   deps: { db: D1Database; journal: D1Database },
   ctx: WriteContext,
-  entry: JournalEntry,
-  build: (guard: Guard) => D1PreparedStatement[],
-  options: { installation?: InstallationGuard } = {},
+  entries: JournalEntry | JournalEntry[],
+  build: (guard: Guard, opIds: string[]) => D1PreparedStatement[],
+  options: JournaledOptions = {},
 ): Promise<JournaledOutcome> {
   const { db, journal } = deps;
-  const flags = await readJournalFlagsUncached(journal);
-  if (flags.maintenanceMode) return { ok: false, reason: "journal_refused" };
-  const opId = newId();
-  const begun = await journalBegin(journal, ctx, flags.journalFence, opId, entry);
+  const list = Array.isArray(entries) ? entries : [entries];
+  let journalFence = options.journalFence;
+  if (journalFence === undefined) {
+    const flags = await readJournalFlagsUncached(journal);
+    if (flags.maintenanceMode) return { ok: false, reason: "journal_refused" };
+    journalFence = flags.journalFence;
+  }
+  const opIds = options.opIds ?? list.map(() => newId());
+  if (opIds.length !== list.length) throw new Error("one op ID per journal entry");
+  const begun = await journalBeginMany(
+    journal, ctx, journalFence, list.map((entry, i) => ({ opId: opIds[i]!, entry })), options,
+  );
   if (!begun.ok) return begun;
-  // If the batch throws (for example a timeout after commit), the row stays
+  // If the batch throws (for example a timeout after commit), the rows stay
   // pending and the resolver decides from security_ops once the writer's
   // deadline has passed.
   let dependentCount = 0;
   const outcome = await guardedBatch(db, ctx, (g) => {
-    const statements = build(g);
+    const statements = build(g, opIds);
     dependentCount = statements.length;
-    return [...statements, securityOpStatement(db, g, opId, entry)];
+    return [...statements, ...list.map((entry, i) => securityOpStatement(db, g, opIds[i]!, entry))];
   }, options);
-  await journalFinish(journal, begun.seq, outcome.ok ? "committed" : "failed", flags.journalFence);
-  if (!outcome.ok) return { ...outcome, opId };
-  return { ok: true, results: outcome.results.slice(0, dependentCount), opId };
+  await journalFinish(journal, begun.seqs, outcome.ok ? "committed" : "failed", journalFence);
+  if (!outcome.ok) return { ...outcome, opId: opIds[0]!, opIds };
+  return { ok: true, results: outcome.results.slice(0, dependentCount), opId: opIds[0]!, opIds };
 }
 
 /** Did this specific operation commit in the main database? (F2) */
 export async function operationCommitted(db: D1Database, opId: string): Promise<boolean> {
-  const row = await db.prepare(`SELECT 1 AS found FROM security_ops WHERE op_id = ?`).bind(opId)
-    .first<{ found: number }>();
-  return row !== null;
+  return (await operationCommittedAt(db, opId)) !== null;
+}
+
+/** The receipt's commit time, or null when the operation isn't present. */
+export async function operationCommittedAt(db: D1Database, opId: string): Promise<number | null> {
+  const row = await db.prepare(`SELECT committed_at FROM security_ops WHERE op_id = ?`).bind(opId)
+    .first<{ committed_at: number }>();
+  return row?.committed_at ?? null;
 }
 
 /**
@@ -197,25 +286,26 @@ export async function resolvePending(
 
   const tally = { committed: 0, failed: 0 };
   for (const row of results) {
-    const outcome = (await operationCommitted(db, row.op_id)) ? "committed" : "failed";
+    const committedAt = await operationCommittedAt(db, row.op_id);
+    const outcome = committedAt !== null ? "committed" : "failed";
     await options.beforeDecide?.();
     const statement = options.runbookWindow
       ? journal
           .prepare(
-            `UPDATE journal SET outcome = ?, resolved_at = ${NOW_MS}
-              WHERE seq = ? AND outcome = 'pending'
+            `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS}, last_applied_at = ?4
+              WHERE seq = ?2 AND outcome = 'pending'
                 AND (SELECT maintenance_mode FROM flags WHERE id = 1) = 1
                 AND (SELECT runbook_step FROM flags WHERE id = 1) = 1
                 AND (SELECT restore_detected_at FROM flags WHERE id = 1) IS NULL
-                AND (SELECT journal_fence FROM flags WHERE id = 1) = ?`,
+                AND (SELECT journal_fence FROM flags WHERE id = 1) = ?3`,
           )
-          .bind(outcome, row.seq, flags.journalFence)
+          .bind(outcome, row.seq, flags.journalFence, committedAt)
       : journal
           .prepare(
-            `UPDATE journal SET outcome = ?, resolved_at = ${NOW_MS}
-              WHERE seq = ? AND outcome = 'pending' AND ${gate}`,
+            `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS}, last_applied_at = ?4
+              WHERE seq = ?2 AND outcome = 'pending' AND ${gate.replace("?", "?3")}`,
           )
-          .bind(outcome, row.seq, flags.journalFence);
+          .bind(outcome, row.seq, flags.journalFence, committedAt);
     const result = await statement.run();
     if (result.meta.changes > 0) tally[outcome]++;
   }
@@ -253,8 +343,9 @@ export async function replayOperation(
   return (outcome.results[0]?.meta.changes ?? 0) > 0 ? "applied" : "skipped";
 }
 
-/** Journal retention (F11): committed and failed rows 90 days after
- *  resolution; uncertain rows 90 days after the owner's review, never before.
+/** Journal retention (F11, Phase 2 F3): committed and failed rows 90 days
+ *  after MAX(resolution, last application); uncertain rows 90 days after the
+ *  owner's review, never before.
  *  Pending rows are never purged. Bounded batches. */
 export const JOURNAL_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 export async function purgeJournal(journal: D1Database, limit = 500, maxRounds = 20): Promise<number> {
@@ -266,7 +357,8 @@ export async function purgeJournal(journal: D1Database, limit = 500, maxRounds =
       .prepare(
         `DELETE FROM journal WHERE seq IN (
            SELECT seq FROM (
-             SELECT seq FROM journal WHERE outcome IN ('committed','failed') AND resolved_at < ${NOW_MS} - ?1 LIMIT ?2)
+             SELECT seq FROM journal WHERE outcome IN ('committed','failed') AND resolved_at < ${NOW_MS} - ?1
+               AND COALESCE(last_applied_at, 0) < ${NOW_MS} - ?1 LIMIT ?2)
            UNION ALL
            SELECT seq FROM (
              SELECT seq FROM journal WHERE outcome = 'uncertain' AND reviewed_at < ${NOW_MS} - ?1 LIMIT ?2)

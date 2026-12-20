@@ -1,7 +1,7 @@
 // Configuration flags (design §7.3). Flags are cached for 60 s per isolate.
 // The fence is never read from here: openContext reads it uncached.
 
-export const MIN_SCHEMA = 1;
+export const MIN_SCHEMA = 2;
 /** Highest breaking (contract) schema version this build understands (§9). */
 export const KNOWN_BREAKING_SCHEMA = 1;
 const FLAG_TTL_MS = 60_000;
@@ -18,6 +18,14 @@ export interface Flags {
   dispatchEnabled: boolean;
   minBundleVersion: string;
   motnCycleAnchorDay: number;
+  // Phase 2 (#25)
+  provisionalCap: number;
+  restoreRefreshUntil: number;
+  appleStatusHourly: number;
+  appleHistoryHourly: number;
+  verificationsHourly: number;
+  newShowDaily: number;
+  authenticatedHourly: number;
 }
 
 let cache: { flags: Flags; at: number } | undefined;
@@ -46,6 +54,13 @@ export async function getFlags(db: D1Database, nowMs = Date.now()): Promise<Flag
     dispatchEnabled: bool("dispatch_enabled"),
     minBundleVersion: map.get("min_bundle_version") ?? "0",
     motnCycleAnchorDay: num("motn_cycle_anchor_day", 1),
+    provisionalCap: num("provisional_cap", 100),
+    restoreRefreshUntil: num("restore_refresh_until", 0),
+    appleStatusHourly: num("apple_status_hourly", 3000),
+    appleHistoryHourly: num("apple_history_hourly", 300),
+    verificationsHourly: num("verifications_hourly", 3000),
+    newShowDaily: num("new_show_daily", 5000),
+    authenticatedHourly: num("authenticated_hourly", 20000),
   };
   cache = { flags, at: nowMs };
   return flags;

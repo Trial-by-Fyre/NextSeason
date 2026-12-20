@@ -1,8 +1,8 @@
 # NextSeason V2 backend
 
-Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24. The protocol is in #23 and the Phase 1 design in #24.
+Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24 and the Phase 2 registration, entitlements and sync server from #25. The protocol is in #23 and the designs in #24 and #25.
 
-Phase 1 has no public HTTP routes, so every request gets 404. Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores and purge old data. Registration, entitlements, Watchlist sync and tokens arrive in #25. Provider polling arrives in #26, and fan-out and APNs in #27.
+The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until #26/#27. Every route is off until the `registration_enabled` switch is turned on. Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Provider polling arrives in #26, and fan-out and APNs in #27.
 
 ## Layout
 
@@ -15,7 +15,13 @@ Phase 1 has no public HTTP routes, so every request gets 404. Cron jobs dispatch
 | `src/work.ts`, `src/quota.ts`, `src/counters.ts` | Shared work items and leases, provider quota reservations, global limits |
 | `src/journal.ts`, `src/restore.ts` | Journal write order and resolver, maintenance mode, detection of restores done outside the runbook |
 | `src/ops.ts`, `src/retention.ts`, `src/log.ts` | Heartbeats, alerts, usage metering, retention purge, redacting logger |
+| `src/http`, `src/identity` | Request pipeline, authentication, registration, rotation, deletion, contact tracking |
+| `src/entitlements` | StoreKit verification, App Store Server API, facts merge, effective plan, link admission, notifications, status job |
+| `src/watchlist.ts`, `src/apns-token.ts`, `src/projection.ts`, `src/admission.ts`, `src/current.ts` | Watchlist snapshots, tokens, monitoring projection, show admission, current state |
+| `src/security` | The security-operation catalog (live, owner requests and replay share it), the replay job and owner requests |
+| `src/lifecycle.ts` | Provisional expiry, orphan purge, Phase 2 retention |
 | `scripts/restore` | Owner-run restore runbook. The tests execute the same SQL files. |
+| `scripts/ops/security-op.sh` | Owner security operations (suspend, reset, claims, `config-set`, …), executed by the Worker as journaled owner requests |
 | `scripts/ops/replay-outbox.sh` | Owner-run replay of dead or parked outbox rows |
 
 ## Tests
@@ -33,10 +39,12 @@ Fault scenarios in the tests are deterministic interleavings within one process:
 ## Safety rules
 
 - Every main-database mutation goes through `guardedBatch`. A test fails if other code writes directly.
-- Security mutations go through `runJournaled`, which records the operation ID in `security_ops` in the same batch. After a restore, replay journal rows in `seq` order with `replayOperation`.
+- Security mutations are catalog actions (`src/security/catalog.ts`) run through `runJournaled`, which records the operation ID in `security_ops` in the same batch. After a restore, runbook step 4 asks the Worker's maintenance job to replay them in `seq` order; uncertain operations that would loosen access are not applied and are listed for review.
+- Every owner change to `config` goes through `security-op.sh config-set`, so a restore can't silently undo it. Runbook-managed keys are excluded.
 - Outbox handlers perform external effects and return their database effects; those commit together with `done` under the execution claim. Don't write to the database from inside a handler.
 - Call `markDispatched` immediately before every provider call made under a quota reservation.
 - `scripts/restore/runbook.sh` is the only supported way to restore the main database. A restore done any other way is detected and suspends the system until the runbook is run with `--already-restored`.
 - Queue messages and cross-database references use random UUIDs. Token versions are random 128-bit values, compared only for equality.
 - Never log credentials, tokens, JWS, receipts or Watchlists. Use `log()` from `src/log.ts`.
+- Secrets (Wrangler secrets, never committed): `NOTIFICATION_PATH`, `APPLE_API_ISSUER_ID`, `APPLE_API_KEY_ID`, `APPLE_API_PRIVATE_KEY`, and on `dev` only `STOREKIT_TEST_ROOT_B64`. `TEAM_ID` (JTVUXCB28U, owner-confirmed) is set per backend in `wrangler.jsonc`.
 - Database IDs in `wrangler.jsonc` are placeholders. Creating resources, applying remote migrations, deploying and running the scripts in `scripts/` all change hosted state and need the owner's explicit approval.

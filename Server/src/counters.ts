@@ -51,3 +51,41 @@ export async function perIpAllowed(limiter: RateLimit | undefined, ip: string): 
   const { success } = await limiter.limit({ key: rateLimitKey(ip) });
   return success;
 }
+
+export interface CounterSpec {
+  name: string;
+  windowMs: number;
+  limit: number;
+  /** Units to reserve (default 1). Refused unless all of them fit. */
+  units?: number;
+}
+
+/**
+ * Several counters in one guarded batch (Phase 2 §2.2 step 7–8, §3.2). Each
+ * counter is refused at its limit in its own statement. Returns the first
+ * refusal; counters that admitted stay counted (a small over-count on
+ * refusal is acceptable for abuse limits).
+ */
+export async function incrementMany(
+  db: D1Database,
+  ctx: WriteContext,
+  specs: CounterSpec[],
+): Promise<CounterResult> {
+  if (specs.length === 0) return { admitted: true };
+  const outcome = await guardedBatch(db, ctx, (g) => specs.map((s) => {
+    const window = `(${NOW_MS} / ${s.windowMs}) * ${s.windowMs}`;
+    return db.prepare(
+      `INSERT INTO counters (name, window_start, count)
+       SELECT ?1, ${window}, ?3 WHERE ?3 <= ?2 AND ${g.where}
+       ON CONFLICT (name, window_start) DO UPDATE SET count = count + ?3
+       WHERE counters.count + ?3 <= ?2
+       RETURNING window_start`,
+    ).bind(s.name, s.limit, s.units ?? 1);
+  }));
+  if (!outcome.ok) return { admitted: false, retryAfterS: 30 };
+  const refused = specs.findIndex((_, i) => outcome.results[i]!.meta.changes === 0);
+  if (refused < 0) return { admitted: true };
+  const windowMs = specs[refused]!.windowMs;
+  const now = await db.prepare(`SELECT ${NOW_MS} AS now`).first<{ now: number }>();
+  return { admitted: false, retryAfterS: Math.ceil((windowMs - ((now?.now ?? 0) % windowMs)) / 1000) };
+}

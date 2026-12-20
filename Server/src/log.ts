@@ -11,7 +11,8 @@ const allowedFields = new Set([
 const secretPatterns: RegExp[] = [
   /nsc_[A-Za-z0-9-]+\.[A-Za-z0-9_-]+/g,                       // installation credential
   /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,        // JWS / JWT
-  /\b[0-9a-f]{64}\b/gi,                                       // APNs token, hashes
+  /\b[0-9a-f]{32,}\b/gi,                                      // APNs tokens (64–200 hex), hashes, verifiers
+  /[A-Za-z0-9_+/-]{40,}={0,2}/g,                              // raw secrets, base64 blobs (receipts, keys)
   /Bearer\s+\S+/gi,
 ];
 

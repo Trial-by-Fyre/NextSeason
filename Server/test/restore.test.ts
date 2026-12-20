@@ -53,7 +53,18 @@ function runbook(restoreId: string) {
       runSql(journal(), options.alreadyRestored ? "step2-already-restored-journal.sql" : "step2-journal.sql",
         { bookmark: "bm", restore_id: restoreId }),
     replayList: () => runSql(journal(), "step4-list-replay.sql"),
-    step4: () => runSql(journal(), "step4-journal.sql", { restore_id: restoreId }),
+    step3: () => runSql(journal(), "step3-journal.sql", { restore_id: restoreId }),
+    requestReplay: () => runSql(journal(), "step4-request-replay.sql", { restore_id: restoreId }),
+    replayReport: () => runSql(journal(), "step4-replay-report.sql", { restore_id: restoreId }),
+    confirmReplayed: () => runSql(journal(), "step4-journal.sql", { restore_id: restoreId }),
+    /** Phase 1 tests replay their own stand-in actions, so this helper marks
+     *  the Worker's replay job done instead of running it (Phase 2 §4.3). */
+    step4: async () => {
+      await runSql(journal(), "step3-journal.sql", { restore_id: restoreId });
+      await runSql(journal(), "step4-request-replay.sql", { restore_id: restoreId });
+      await journal().prepare(`UPDATE flags SET replay_state = 'done' WHERE id = 1 AND replay_restore_id = ?`).bind(restoreId).run();
+      return runSql(journal(), "step4-journal.sql", { restore_id: restoreId });
+    },
     step5: async () => {
       const [row] = await runSql(journal(), "step5-journal.sql", { restore_id: restoreId });
       await runSql(db(), "step5-main.sql", { fence: rand(), epoch: Number(row!.event_epoch) });

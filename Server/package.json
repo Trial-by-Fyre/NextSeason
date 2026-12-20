@@ -12,5 +12,9 @@
     "typescript": "7.1.2",
     "vitest": "5.1.2",
     "wrangler": "4.176.0"
+  },
+  "dependencies": {
+    "@apple/app-store-server-library": "4.0.0",
+    "node-app-attest": "2.2.0"
   }
 }

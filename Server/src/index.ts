@@ -1,6 +1,6 @@
-// NextSeason V2 backend Worker (Issue #24, Phase 1).
-// Phase 1 has no public routes: every HTTP request gets 404. Registration,
-// entitlements, Watchlist, tokens and reconcile arrive with #25.
+// NextSeason V2 backend Worker (Issues #24, #25).
+// Phase 2 adds the HTTP API (registration, entitlements, Watchlist, tokens),
+// the security catalog, replay, owner requests and lifecycle jobs.
 
 import { getFlags, schemaCompatible } from "./config";
 import { openContext, type WriteContext } from "./db/guarded";
@@ -14,12 +14,33 @@ import {
 import { settleExpired } from "./quota";
 import { checkRestoreCanary } from "./restore";
 import { purge } from "./retention";
+import { cleanupUnknownShows, runAdmission } from "./admission";
+import { runHistoryRecovery } from "./entitlements/notifications";
+import { runStatusJob } from "./entitlements/status-job";
+import { handleRequest } from "./http/entry";
+import { runLifecycle } from "./lifecycle";
+import { runProjectionCron } from "./projection";
+import { runOwnerRequests } from "./security/owner-requests";
+import { runReplayJob } from "./security/replay";
+import { defaultServices, type Services } from "./services";
+import { readCheckpoint } from "./work";
 
-export interface Env {
-  BACKEND: "dev" | "beta" | "prod";
-  DB: D1Database;
-  JOURNAL: D1Database;
-  DISPATCH: Queue<DispatchMessage>;
+export type { Env } from "./env";
+import type { Env } from "./env";
+
+let servicesCache: WeakMap<Env, Services> = new WeakMap();
+export function servicesFor(env: Env): Services {
+  let services = servicesCache.get(env);
+  if (!services) {
+    services = defaultServices(env);
+    servicesCache.set(env, services);
+  }
+  return services;
+}
+/** Tests inject fakes here. */
+export function setServicesForTest(env: Env, services: Services | undefined): void {
+  if (services) servicesCache.set(env, services);
+  else servicesCache = new WeakMap();
 }
 
 /** Outbox handlers by kind. #27 registers `fanout`; Phase 1 has none, so a
@@ -59,14 +80,19 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
     return;
   }
 
-  // During maintenance only the runbook-window resolver may run.
+  // During maintenance only the runbook-window jobs may run: the resolver
+  // (step 1) and replay (step 3, Phase 2 §4.3). Both gate themselves.
   if (journalFlags.maintenanceMode) {
     if (cron === CRON_MAINTENANCE) {
       await resolvePending(env.JOURNAL, env.DB, { runbookWindow: true });
     }
+    if (cron === CRON_MAINTENANCE || cron === CRON_DISPATCH) {
+      await runReplayJob(env);
+    }
     return;
   }
 
+  const services = servicesFor(env);
   switch (cron) {
     case CRON_DISPATCH:
       if (flags.dispatchEnabled) {
@@ -74,6 +100,11 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
           await dispatch({ db: env.DB, queue: env.DISPATCH }, ctx);
         });
       }
+      await runJob(env, "minute", 60_000, async (ctx) => {
+        await runOwnerRequests(env);
+        await runProjectionCron(env);
+        await runAdmission(env.DB, ctx);
+      });
       return;
     case CRON_MAINTENANCE:
       await runJob(env, "maintenance", 5 * 60_000, async (ctx) => {
@@ -83,15 +114,30 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
         await resolvePending(env.JOURNAL, env.DB);
         await outboxHealth(env.DB, ctx, { dispatchEnabled: flags.dispatchEnabled, maintenance: false });
         await watchdog(env.DB, ctx, { maintenance: false, dispatchEnabled: flags.dispatchEnabled });
+        await runStatusJob(env, services, ctx, flags);
+        // A history recovery window in progress resumes every 5 minutes (F13).
+        if (await readCheckpoint(env.DB, "history_recovery")) {
+          await runHistoryRecovery(env, services, ctx, historyLimits(env, flags));
+        }
       });
       return;
     case CRON_DAILY:
       await runJob(env, "retention", 24 * 60 * 60_000, async (ctx) => {
         await purge(env.DB, ctx);
         await purgeJournal(env.JOURNAL);
+        await runLifecycle(env, ctx, flags);
+        await cleanupUnknownShows(env.DB, ctx);
+        await runHistoryRecovery(env, services, ctx, historyLimits(env, flags));
       });
       return;
   }
+}
+
+function historyLimits(env: Env, flags: Awaited<ReturnType<typeof getFlags>>) {
+  return {
+    historyHourly: env.BACKEND === "prod" ? flags.appleHistoryHourly : Math.max(1, Math.floor(flags.appleHistoryHourly / 10)),
+    verificationsHourly: flags.verificationsHourly,
+  };
 }
 
 /** Queue entry point. Consumers write a heartbeat and usage per batch (L7). */
@@ -115,8 +161,8 @@ export async function queue(batch: MessageBatch<DispatchMessage>, env: Env): Pro
 }
 
 export default {
-  async fetch(): Promise<Response> {
-    return Response.json({ error: "not_found" }, { status: 404 });
+  async fetch(request, env, ctx): Promise<Response> {
+    return handleRequest(request, env, servicesFor(env), (p) => ctx.waitUntil(p));
   },
 
   async scheduled(controller, env): Promise<void> {

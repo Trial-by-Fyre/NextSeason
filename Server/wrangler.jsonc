@@ -1,0 +1,79 @@
+// NextSeason V2 backend (Issue #24). One Worker per backend: the top level is
+// `dev`; `beta` and `prod` are Wrangler environments (spec §1.1). Database IDs
+// are placeholders: no remote resources exist yet, and creating them, applying
+// remote migrations or deploying needs the owner's explicit approval.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "nextseason-dev",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-19",
+  "compatibility_flags": ["fetch_redirect_error"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "traces": { "enabled": true } },
+  "vars": { "BACKEND": "dev" },
+  "triggers": { "crons": ["* * * * *", "*/5 * * * *", "17 3 * * *"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "nextseason-dev-main",
+      "database_id": "00000000-0000-4000-8000-000000000241",
+      "migrations_dir": "migrations/main" },
+    { "binding": "JOURNAL", "database_name": "nextseason-dev-journal",
+      "database_id": "00000000-0000-4000-8000-000000000242",
+      "migrations_dir": "migrations/journal" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "DISPATCH", "queue": "nextseason-dev-dispatch" }],
+    "consumers": [
+      { "queue": "nextseason-dev-dispatch", "max_batch_size": 10, "max_batch_timeout": 5,
+        "max_retries": 5, "retry_delay": 60, "dead_letter_queue": "nextseason-dev-dispatch-dlq" },
+      { "queue": "nextseason-dev-dispatch-dlq", "max_batch_size": 10, "max_batch_timeout": 5,
+        "max_retries": 10, "retry_delay": 300 }
+    ]
+  },
+  "env": {
+    "beta": {
+      "name": "nextseason-beta",
+      "vars": { "BACKEND": "beta" },
+      "triggers": { "crons": ["* * * * *", "*/5 * * * *", "17 3 * * *"] },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "nextseason-beta-main",
+          "database_id": "00000000-0000-4000-8000-000000000243",
+          "migrations_dir": "migrations/main" },
+        { "binding": "JOURNAL", "database_name": "nextseason-beta-journal",
+          "database_id": "00000000-0000-4000-8000-000000000244",
+          "migrations_dir": "migrations/journal" }
+      ],
+      "queues": {
+        "producers": [{ "binding": "DISPATCH", "queue": "nextseason-beta-dispatch" }],
+        "consumers": [
+          { "queue": "nextseason-beta-dispatch", "max_batch_size": 10, "max_batch_timeout": 5,
+            "max_retries": 5, "retry_delay": 60, "dead_letter_queue": "nextseason-beta-dispatch-dlq" },
+          { "queue": "nextseason-beta-dispatch-dlq", "max_batch_size": 10, "max_batch_timeout": 5,
+            "max_retries": 10, "retry_delay": 300 }
+        ]
+      }
+    },
+    "prod": {
+      "name": "nextseason-prod",
+      "vars": { "BACKEND": "prod" },
+      "triggers": { "crons": ["* * * * *", "*/5 * * * *", "17 3 * * *"] },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "nextseason-prod-main",
+          "database_id": "00000000-0000-4000-8000-000000000245",
+          "migrations_dir": "migrations/main" },
+        { "binding": "JOURNAL", "database_name": "nextseason-prod-journal",
+          "database_id": "00000000-0000-4000-8000-000000000246",
+          "migrations_dir": "migrations/journal" }
+      ],
+      "queues": {
+        "producers": [{ "binding": "DISPATCH", "queue": "nextseason-prod-dispatch" }],
+        "consumers": [
+          { "queue": "nextseason-prod-dispatch", "max_batch_size": 10, "max_batch_timeout": 5,
+            "max_retries": 5, "retry_delay": 60, "dead_letter_queue": "nextseason-prod-dispatch-dlq" },
+          { "queue": "nextseason-prod-dispatch-dlq", "max_batch_size": 10, "max_batch_timeout": 5,
+            "max_retries": 10, "retry_delay": 300 }
+        ]
+      }
+    }
+  }
+}

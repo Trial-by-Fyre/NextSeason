@@ -136,6 +136,6 @@ export async function handleWatchlist(rc: RequestContext): Promise<Response> {
     }
     throw error;
   }
-  rc.waitUntil(projectInstallation(rc.env, auth.installationId).catch(() => undefined));
+  rc.waitUntil(projectInstallation(rc.env, auth.installationId, { ctx: rc.ctx }).catch(() => undefined));
   return json(200, { revision: snapshot.revision, currentRevision: snapshot.revision });
 }

@@ -82,7 +82,16 @@ export class FakeApple implements AppleApi {
     if (this.failure === "rate_limited") throw new AppleRateLimited(Date.now() + 120_000);
     return this.statuses.get(transactionId) ?? [];
   }
-  async getNotificationHistory(): Promise<HistoryPage> {
+  historyCalls: { token: string | null }[] = [];
+  /** Thrown once by the next history call. */
+  historyError: Error | null = null;
+  async getNotificationHistory(_window: { startDate: number; endDate: number }, token: string | null): Promise<HistoryPage> {
+    this.historyCalls.push({ token });
+    if (this.historyError) {
+      const e = this.historyError;
+      this.historyError = null;
+      throw e;
+    }
     return this.history.shift() ?? { signedPayloads: [], hasMore: false, paginationToken: null };
   }
 }

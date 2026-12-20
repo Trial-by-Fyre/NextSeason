@@ -61,6 +61,7 @@ export async function handleUpgrade(rc: RequestContext): Promise<Response> {
     throw new ApiError(400, "attestation_invalid");
   }
   const cls = classify(rc.env.BACKEND, verified.validationCategory);
+  if (verified.keyId !== keyId) throw new ApiError(403, "environment_mismatch");
   if (!cls || cls === "sandbox_store_build" && rc.env.BACKEND !== "beta") throw new ApiError(403, "environment_mismatch");
   if (versionBelow(verified.bundleVersion, rc.flags.minBundleVersion)) throw new ApiError(426, "app_version_unsupported");
 

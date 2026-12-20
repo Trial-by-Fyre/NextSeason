@@ -63,13 +63,15 @@ function deletion(c: EffectContext, p: Payload, keepVerifier: boolean): D1Prepar
     ...deleteInstallationRows(c.db, c.where, id),
     c.db.prepare(
       `UPDATE installations SET status = 'deleted', deleted_at = COALESCE(deleted_at, ${NOW_MS}),
-              credential_verifier = ${keepVerifier ? "credential_verifier" : "NULL"},
+              credential_verifier = ${keepVerifier ? "COALESCE(?2, credential_verifier)" : "NULL"},
               pending_verifier = NULL, pending_verifier_expires_at = NULL, key_id = NULL, public_key = NULL,
               receipt = NULL, app_transaction_id = NULL, country = NULL, effective_plan = NULL, plan_reason = NULL,
               projection_due_at = NULL, readiness_push_due_at = NULL, snapshot_hash = NULL, pending_snapshot = NULL,
               provisional_idempotency_key = NULL, challenge_id = NULL
-        WHERE id = ? AND ${c.where}`,
-    ).bind(id),
+        WHERE id = ?1 AND ${c.where}`,
+    // The verifier at deletion time: after a restore to before a rotation the
+    // device's current secret still gets 410, not 401 (review L2).
+    ).bind(...(keepVerifier ? [id, typeof p.verifier === "string" ? p.verifier : null] : [id])),
     ...selfRecord(c.db, c.where, c.subject, c.opId, id),
   ];
 }

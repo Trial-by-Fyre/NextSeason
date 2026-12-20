@@ -144,7 +144,9 @@ export async function runHistoryRecovery(
       await mustCommit(db, ctx, (g) => [
         db.prepare(
           `INSERT INTO apple_lookups (original_transaction_id, refresh_required)
-           SELECT DISTINCT entitlement_id, 1 FROM entitlement_links WHERE entitlement_kind = 'subscription' AND ${g.where}
+           SELECT otid, 1 FROM (
+             SELECT entitlement_id AS otid FROM entitlement_links WHERE entitlement_kind = 'subscription'
+             UNION SELECT entitlement_id FROM pending_links WHERE entitlement_kind = 'subscription') WHERE ${g.where}
            ON CONFLICT (original_transaction_id) DO UPDATE SET refresh_required = 1, fetched_at = 0`,
         ),
       ]);

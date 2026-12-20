@@ -5,6 +5,7 @@
 // commits nothing, so the projection can be late, never silently stale.
 
 import { getFlags } from "./config";
+import { readJournalFlagsUncached } from "./journal";
 import { guardedBatch, openContext, type WriteContext } from "./db/guarded";
 import { NOW_MS } from "./db/sql";
 import type { Env } from "./env";
@@ -48,6 +49,9 @@ export async function projectInstallation(
   options: { ctx?: WriteContext; beforeCommit?: () => Promise<void> } = {},
 ): Promise<ProjectionOutcome> {
   const db = env.DB;
+  // A fresh context would read the current fence, so it must never be opened
+  // during a runbook (review L4); callers with a request pass theirs.
+  if (!options.ctx && (await readJournalFlagsUncached(env.JOURNAL)).maintenanceMode) return "skipped";
   const ctx = options.ctx ?? await openContext(db);
   const flags = await getFlags(db);
   for (let round = 0; round < 2; round++) {
@@ -167,9 +171,11 @@ export async function runProjectionCron(env: Env, limit = 100): Promise<number> 
     `SELECT id FROM installations WHERE status <> 'deleted' AND projection_due_at <= ${NOW_MS}
       ORDER BY projection_due_at LIMIT ?`,
   ).bind(limit).all<{ id: string }>();
+  if (results.length === 0 || (await readJournalFlagsUncached(env.JOURNAL)).maintenanceMode) return 0;
+  const ctx = await openContext(env.DB);
   let done = 0;
   for (const r of results) {
-    if ((await projectInstallation(env, r.id)) === "committed") done++;
+    if ((await projectInstallation(env, r.id, { ctx })) === "committed") done++;
   }
   return done;
 }

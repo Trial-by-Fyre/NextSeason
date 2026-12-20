@@ -107,7 +107,11 @@ export async function purgeOrphans(env: Env, ctx: WriteContext, limit = 50): Pro
       journalFence: flags.journalFence,
       installation: {
         id: row.id, generation: row.credential_generation, allowedStatuses: ["active", "provisional", "reset"],
-        extraWhere: `MAX(last_contact_at, COALESCE(token_unusable_since, 0)) < ${cutoffSql}`, extraParams: [],
+        // Re-checked inside the batch: contact and a usable token (review L3).
+        extraWhere: `MAX(last_contact_at, COALESCE(token_unusable_since, 0)) < ${cutoffSql}
+          AND NOT EXISTS (SELECT 1 FROM apns_tokens t WHERE t.installation_id = installations.id
+                           AND (t.disabled_version IS NULL OR t.disabled_version <> t.token_version)
+                           AND t.authorization_status NOT IN ('denied','notDetermined'))`, extraParams: [],
       },
     });
     if (outcome.ok) purged++;

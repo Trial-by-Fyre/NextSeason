@@ -55,7 +55,10 @@ async function buildPayload(env: Env, ctx: WriteContext, r: RequestRow): Promise
     const base = { installationId: id, verifier: inst.credential_verifier, generation: inst.credential_generation };
     switch (r.action) {
       case "suspended":
-        if (inst.status === "suspended") return { ok: false, reason: "already_suspended" };
+        // Only live installations are suspended: unsuspension restores the
+        // live status by class, so suspending a reset or quarantined
+        // installation would revive it later (review M1).
+        if (inst.status !== "active" && inst.status !== "provisional") return { ok: false, reason: "not_live" };
         return { ok: true, payload: { ...base, priorStatus: inst.status } };
       case "unsuspended":
         if (inst.status !== "suspended") return { ok: false, reason: "not_suspended" };

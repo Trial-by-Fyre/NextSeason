@@ -60,6 +60,13 @@ export interface CounterSpec {
   units?: number;
 }
 
+export class CounterGuardFailed extends Error {
+  readonly code = "guard_failed";
+  constructor(readonly reason: string) {
+    super(`counter batch refused: ${reason}`);
+  }
+}
+
 /**
  * Several counters in one guarded batch (Phase 2 §2.2 step 7–8, §3.2). Each
  * counter is refused at its limit in its own statement. Returns the first
@@ -82,7 +89,9 @@ export async function incrementMany(
        RETURNING window_start`,
     ).bind(s.name, s.limit, s.units ?? 1);
   }));
-  if (!outcome.ok) return { admitted: false, retryAfterS: 30 };
+  // A fenced or expired context is not a rate limit: the request must fail
+  // as unavailable (it started before maintenance or a restore).
+  if (!outcome.ok) throw new CounterGuardFailed(outcome.reason);
   const refused = specs.findIndex((_, i) => outcome.results[i]!.meta.changes === 0);
   if (refused < 0) return { admitted: true };
   const windowMs = specs[refused]!.windowMs;

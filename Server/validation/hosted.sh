@@ -16,6 +16,9 @@ results=validation/results.json
 main=nextseason-dev-main; journal=nextseason-dev-journal
 q=nextseason-dev-dispatch; dlq=nextseason-dev-dispatch-dlq
 wr() { npx wrangler "$@"; }
+q() { # sql field: one value from the remote main DB
+  jget "$(wr d1 execute "$main" --remote --json -c "$cfg" --command="$1" 2>/dev/null || echo "[]")" "0.results.0.$2"
+}
 log() { printf '\n[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
 cleanup() {
@@ -110,6 +113,15 @@ wait_for "lost row recovered by the sweeper" 900 "$(count validation_ok done) >=
 log "4. Restore drill through the runbook (criteria a and b, P1-R1, R3, R4, R4c)"
 export WRANGLER_CONFIG=validation/wrangler.validation.jsonc
 v1=$(jget "$(api token POST)" version); e1=$(jget "$(api event POST)" seq)
+op1=$(jget "$(api secop POST)" op_id)
+[[ -n "$op1" ]] || { echo "journaled op failed" >&2; exit 1; }
+# Two restore scenarios at step 2. (1) The owner's usual path: a bookmark
+# looked up from the requested time. Wherever it lands, recovery must hold:
+# the runbook prints where the data ends and step 4 lists op1 for replay.
+# (2) Step 2r to a bookmark captured right after v1/e1/op1, checked for an
+# exact match. Observed Cloudflare behavior is recorded, never relied on.
+bookmark=$(jget "$(wr d1 time-travel info "$main" --json -c "$cfg" 2>/dev/null)" bookmark)
+[[ -n "$bookmark" ]] || { echo "no bookmark" >&2; exit 1; }
 sleep 5; restore_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 5
 v2=$(jget "$(api token POST)" version); v3=$(jget "$(api token POST)" version)
 e2=$(jget "$(api event POST)" seq); e3=$(jget "$(api event POST)" seq)
@@ -120,19 +132,37 @@ api 'inflight?wait=900&name=B' POST 1200 > validation/.inflight-B & pb=$!
 sleep 5
 rid=$(node -e 'console.log(crypto.randomUUID())')
 scripts/restore/runbook.sh dev 1 "$rid" || { echo "step 1 failed" >&2; exit 1; }
+# Writer C opens mid-drain (after the step 1 fence bump) and writes after the
+# restore, well inside its 10-minute deadline: only the fence can stop it.
+( sleep 420; api 'inflight?wait=570&name=C' POST 1200 > validation/.inflight-C ) & pc=$!
 if scripts/restore/runbook.sh dev 2 "$rid" 00000000-00000000-00000000-00000000000000000000000000000000 >/dev/null 2>&1; then
   record drain_enforced '"FAIL: step 2 ran before the drain"'; exit 1
 else record drain_enforced '"pass"'; fi
 log "Drain: waiting 11.5 minutes"; sleep 690
-bookmark=$(jget "$(wr d1 time-travel info "$main" --timestamp="$restore_ts" --json -c "$cfg" 2>/dev/null)" bookmark)
-[[ -n "$bookmark" ]] || { echo "no bookmark" >&2; exit 1; }
-scripts/restore/runbook.sh dev 2 "$rid" "$bookmark" || { echo "step 2 failed" >&2; exit 1; }
-wait "$pa"; wait "$pb"
+ts_bookmark=$(jget "$(wr d1 time-travel info "$main" --timestamp="$restore_ts" --json -c "$cfg" 2>/dev/null)" bookmark)
+[[ -n "$ts_bookmark" ]] || { echo "no bookmark for $restore_ts" >&2; exit 1; }
+step2_out=$(scripts/restore/runbook.sh dev 2 "$rid" "$ts_bookmark") || { echo "step 2 failed" >&2; exit 1; }
+echo "$step2_out"
+ts_token=$(q "SELECT token_version AS v FROM apns_tokens WHERE installation_id = 'validation-installation'" v)
+ts_op1=$(q "SELECT COUNT(*) AS n FROM security_ops WHERE op_id = '$op1'" n)
+listed=$(scripts/restore/runbook.sh dev 4 "$rid")
+op1_listed=$([[ "$listed" == *"$op1"* ]] && echo true || echo false)
+record timestamp_restore "{\"requested\":\"$restore_ts\",\"bookmark\":\"$ts_bookmark\",\"same_as_captured\":$([[ $bookmark == "$ts_bookmark" ]] && echo true || echo false),\"runbook_reported\":\"$(echo "$step2_out" | grep 'Latest write' | sed 's/.*: //')\",\"has_v1\":$([[ $ts_token == "$v1" ]] && echo true || echo false),\"has_v2_or_v3\":$([[ $ts_token == "$v2" || $ts_token == "$v3" ]] && echo true || echo false),\"op1_present\":$([[ $ts_op1 == 1 ]] && echo true || echo false),\"op1_listed_for_replay\":$op1_listed}"
+[[ "$op1_listed" == true ]] || fail "step 4 doesn't list the journaled op for replay after a timestamp restore"
+scripts/restore/runbook.sh dev 2r "$rid" "$bookmark" || { echo "step 2r failed" >&2; exit 1; }
+[[ "$(q "SELECT COUNT(*) AS n FROM security_ops WHERE op_id = '$op1'" n)" == 1 ]] || fail "captured-bookmark restore is missing the journaled op"
+step2_done_ms=$(node -e 'console.log(Date.now())')
+wait "$pa"; wait "$pb"; wait "$pc"
 record inflight_A_after_step1 "$(cat validation/.inflight-A)"
 record inflight_B_after_restore "$(cat validation/.inflight-B)"
-rm -f validation/.inflight-A validation/.inflight-B
+record inflight_C_fence_only "$(cat validation/.inflight-C)"
+record step2_done_ms "$step2_done_ms"
+rm -f validation/.inflight-A validation/.inflight-B validation/.inflight-C
 [[ "$(jget "$(cat "$results")" inflight_A_after_step1.outcome)" == fenced ]] || fail "writer A wasn't fenced"
 [[ "$(jget "$(cat "$results")" inflight_B_after_restore.outcome)" =~ ^(expired|fenced)$ ]] || fail "writer B committed after the restore"
+[[ "$(jget "$(cat "$results")" inflight_C_fence_only.outcome)" == fenced ]] || fail "writer C wasn't fenced"
+c_at=$(jget "$(cat "$results")" inflight_C_fence_only.written_at_ms)
+[[ -n "$c_at" && "$c_at" -gt "$step2_done_ms" ]] || fail "writer C wrote before the restore finished, so the fence-only check is inconclusive"
 scripts/restore/runbook.sh dev 3 "$rid"
 scripts/restore/runbook.sh dev 4 "$rid"
 scripts/restore/runbook.sh dev 4 "$rid" --replayed
@@ -142,7 +172,7 @@ scripts/restore/runbook.sh dev 7 "$rid"
 unset WRANGLER_CONFIG
 restored=$(jget "$(api token)" version); v4=$(jget "$(api token POST)" version); e4=$(jget "$(api event POST)" seq)
 record after_restore "{\"restored_version\":\"$restored\",\"restored_equals_v1\":$([[ $restored == "$v1" ]] && echo true || echo false),\"v4\":\"$v4\",\"v4_reused\":$([[ $v4 == "$v1" || $v4 == "$v2" || $v4 == "$v3" ]] && echo true || echo false),\"new_seq\":$e4,\"autoincrement_rewound\":$([[ "$e4" -le "$e3" ]] && echo true || echo false)}"
-[[ "$restored" == "$v1" ]] || fail "restored data doesn't match the restore point (restore landed earlier than $restore_ts)"
+[[ "$restored" == "$v1" ]] || fail "restored data doesn't match the captured bookmark $bookmark"
 [[ "$v4" != "$v1" && "$v4" != "$v2" && "$v4" != "$v3" ]] || fail "token version reused"
 wait_for "after step 7: maintenance off, no validation row left in flight" 900 "!s.journal.maintenanceMode && $(count validation_ok done) >= 6 && !s.outbox.some(r=>r.kind==='validation_ok'&&r.state!=='done')" && r=pass || r=fail; record post_runbook_outbox "\"$r\""
 log "Waiting one maintenance cron for the canary"; sleep 330

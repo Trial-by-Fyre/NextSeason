@@ -45,6 +45,17 @@ describe("heartbeats and alerts (design §8)", () => {
     expect(await watchdog(db(), ctx, { maintenance: false, dispatchEnabled: false })).toEqual(["consumer"]);
   });
 
+  it("a first run with no success yet is not stale; a failed first run is (hosted drill)", async () => {
+    const ctx = await openContext(db());
+    const normal = { maintenance: false, dispatchEnabled: true };
+    await heartbeatStart(db(), ctx, "maintenance", 300_000);
+    expect(await watchdog(db(), ctx, normal)).toEqual([]);
+    await db().prepare(`UPDATE heartbeats SET last_started_at = 0`).run();
+    expect(await watchdog(db(), ctx, normal)).toEqual(["maintenance"]);
+    await heartbeatStart(db(), ctx, "maintenance", 300_000);
+    expect(await watchdog(db(), ctx, normal)).toEqual(["maintenance"]);
+  });
+
   it("meters D1 rows per component", async () => {
     const ctx = await openContext(db());
     await heartbeatStart(db(), ctx, "x", 1000);

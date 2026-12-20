@@ -7,7 +7,7 @@ import worker, { handlers, queue, scheduled, type Env } from "../src/index";
 import { guardedBatch, openContext } from "../src/db/guarded";
 import { NOW_MS, newId } from "../src/db/sql";
 import { recordObservation } from "../src/events";
-import { readJournalFlagsUncached } from "../src/journal";
+import { readJournalFlagsUncached, runJournaled } from "../src/journal";
 import { dispatch } from "../src/outbox";
 import { newTokenVersion } from "../src/tokens";
 
@@ -138,11 +138,12 @@ async function inflight(env: ValidationEnv, waitS: number, name: string) {
   const db = env.DB;
   const ctx = await openContext(db);
   await new Promise((r) => setTimeout(r, waitS * 1000));
+  const writtenAtMs = Date.now();
   const outcome = await guardedBatch(db, ctx, (g) => [
     db.prepare(`INSERT INTO checkpoints (name, value_json, updated_at) SELECT ?, '1', ${NOW_MS} WHERE ${g.where}`)
       .bind(`validation:inflight:${name}`),
   ]);
-  return { name, waited_s: waitS, opened_fence_prefix: ctx.fence.slice(0, 6), outcome: outcome.ok ? "committed" : outcome.reason };
+  return { name, waited_s: waitS, opened_fence_prefix: ctx.fence.slice(0, 6), written_at_ms: writtenAtMs, outcome: outcome.ok ? "committed" : outcome.reason };
 }
 
 async function token(env: ValidationEnv, register: boolean) {
@@ -167,6 +168,19 @@ async function token(env: ValidationEnv, register: boolean) {
   const row = await db.prepare(`SELECT token_version FROM apns_tokens WHERE installation_id = 'validation-installation'`)
     .first<{ token_version: string }>();
   return { version: row?.token_version ?? null };
+}
+
+/** A journaled security operation, so the drill's replay list is not empty. */
+async function securityOp(env: ValidationEnv) {
+  const db = env.DB;
+  const ctx = await openContext(db);
+  const name = `validation:secop:${newId()}`;
+  const outcome = await runJournaled(
+    { db, journal: env.JOURNAL }, ctx,
+    { subject: "validation-installation", action: "validation", payload: { name } },
+    (g) => [db.prepare(`INSERT INTO checkpoints (name, value_json, updated_at) SELECT ?, '1', ${NOW_MS} WHERE ${g.where}`).bind(name)],
+  );
+  return { outcome: outcome.ok ? "ok" : outcome.reason, op_id: "opId" in outcome ? outcome.opId ?? null : null };
 }
 
 async function event(env: ValidationEnv) {
@@ -225,6 +239,7 @@ export default {
       }
       case "token": return json(await token(env, request.method === "POST"));
       case "event": return json(await event(env));
+      case "secop": return json(await securityOp(env));
       default: return worker.fetch();
     }
   },

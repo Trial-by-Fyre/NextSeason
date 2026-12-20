@@ -83,8 +83,15 @@ export async function watchdog(
   if (options.maintenance) return [];
   const { results } = await db
     .prepare(
+      // A job on its first run has no success yet: judge it by its start, so
+      // a new deployment (or the maintenance job running this check) does not
+      // flag itself. After a failed first run (runs > 1, still no success) it
+      // is stale at once.
       `SELECT name FROM heartbeats
-        WHERE COALESCE(last_success_at, 0) + 3 * interval_ms < ${NOW_MS}`,
+        WHERE CASE
+          WHEN last_success_at IS NOT NULL THEN last_success_at + 3 * interval_ms < ${NOW_MS}
+          WHEN runs <= 1 THEN COALESCE(last_started_at, 0) + 3 * interval_ms < ${NOW_MS}
+          ELSE 1 END`,
     )
     .all<{ name: string }>();
   let names = results.map((r) => r.name);

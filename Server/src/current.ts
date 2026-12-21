@@ -13,6 +13,14 @@ import { DAY_MS, RANDOM_TOKEN } from "./security/sql";
 
 const READINESS_MS = 72 * 3_600_000;
 
+/** Q1: readiness never promises past what is already known to end sooner:
+ *  the earliest of 72 hours, the plan's own validity (verified expiry or the
+ *  derived grace deadline) and the provisional registration's expiry. */
+export function readinessValidUntil(now: number, planValidUntil: number | null, provisionalExpiresAt: number | null): number {
+  const known = [planValidUntil, provisionalExpiresAt].filter((v): v is number => v !== null);
+  return Math.max(now, Math.min(now + READINESS_MS, ...known));
+}
+
 interface InstallationRow {
   status: string;
   class: string | null;
@@ -105,7 +113,7 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
     readiness: {
       revision: row.current_revision,
       evaluatedAt: new Date(now).toISOString(),
-      validUntil: new Date(now + READINESS_MS).toISOString(),
+      validUntil: new Date(readinessValidUntil(now, result.validUntil, row.status === "provisional" ? row.provisional_expires_at : null)).toISOString(),
     },
     provisionalExpiresAt: row.provisional_expires_at !== null ? new Date(row.provisional_expires_at).toISOString() : null,
     attention,

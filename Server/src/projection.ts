@@ -10,7 +10,7 @@ import { guardedBatch, openContext, type WriteContext } from "./db/guarded";
 import { NOW_MS } from "./db/sql";
 import type { Env } from "./env";
 import { admissionStatements, eligibleSql, PENDING_LINK_TTL_MS } from "./entitlements/links";
-import { computePlan, GRACE_MS, type PlanResult } from "./entitlements/plan";
+import { computePlan, GRACE_MS, statusConfirmedExpiry, type PlanResult } from "./entitlements/plan";
 
 export const FREE_LIMIT = 3; // WatchlistLimitPolicy
 const ALL_BUT_DELETED = ["active", "provisional", "reset", "suspended", "quarantined"] as const;
@@ -160,7 +160,7 @@ function graceToPin(
   if (result.reason !== "verifying" || !result.grantedBy) return null;
   const s = subs.get(result.grantedBy.entitlementId);
   if (!s || s.uncertainSince !== null || !s.lastTx) return null;
-  const effective = Math.max(s.lastTx.expiresDate ?? 0, s.maxValidExpires ?? 0, s.graceEnd ?? 0);
+  const effective = statusConfirmedExpiry(s); // H1: never a transaction fact alone
   if (effective <= 0 || effective > now || now >= effective + GRACE_MS) return null;
   return { otid: s.originalTransactionId, since: effective };
 }

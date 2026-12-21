@@ -63,14 +63,15 @@ export async function handleClaim(rc: RequestContext): Promise<Response> {
 
   // Record the Apple Account (never replace a different one here: only a
   // complete evidence submission changes accounts) and link if approved.
-  const sameOrNew = auth.appTransactionId === null || auth.appTransactionId === atid;
+  // Both decide on the account as it is inside this batch (H2): the admission
+  // statements link only while the installation's account is this one.
   const requestHash = await sha256Hex(rc.bodyText ?? "");
-  await revisionGuardedCommit(rc, revision, requestHash, (where) => sameOrNew ? [
+  await revisionGuardedCommit(rc, revision, requestHash, (where) => [
     db.prepare(`UPDATE installations SET app_transaction_id = ? WHERE id = ? AND app_transaction_id IS NULL AND ${where}`)
       .bind(atid, auth.installationId),
     ...(claim.status === "approved" ? admissionStatements(db, where, {
       kind: "complimentary", entitlementId: claim.id, installationId: auth.installationId, appTransactionId: atid,
     }) : []),
-  ] : []);
+  ]);
   return json(200, { claimStatus: claim.status });
 }

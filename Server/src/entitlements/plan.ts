@@ -16,8 +16,10 @@ export interface SubscriptionFacts {
     revoked: boolean;
     isUpgraded: boolean;
   } | null;
-  /** Max expires_date of unrevoked, non-superseded transactions. */
-  maxValidExpires: number | null;
+  /** sub_status.status_expires_date: the last transaction's expiry as
+   *  confirmed by the accepted Apple status (H1). A transaction fact alone
+   *  (client JWS, history) never moves it. */
+  statusExpiresDate: number | null;
   graceEnd: number | null;
   uncertainSince: number | null;
   refreshRequired: boolean;
@@ -61,14 +63,14 @@ export function subscriptionState(s: SubscriptionFacts, now: number, restoreRefr
   const activeStatus = s.status === 1 || s.status === 4;
   const txOk = !s.lastTx.revoked && !s.lastTx.isUpgraded;
   if (activeStatus && txOk && s.confirmedInactiveAt === null) {
-    const expiry = s.lastTx.expiresDate ?? 0;
-    const graceEnd = s.status === 4 ? s.graceEnd ?? 0 : 0;
-    const verifiedUntil = Math.max(expiry, graceEnd);
+    // H1: only the status-confirmed expiry counts. A later expiry on the
+    // transaction row (or any other transaction) without an accepted status
+    // neither restores `verified` nor moves the grace base.
+    const verifiedUntil = statusConfirmedExpiry(s);
     if (verifiedUntil > now) return { state: "verified", until: verifiedUntil };
     // Derived operational grace: effective expiry passed, no newer verified
     // fact. The deadline is pinned by uncertain_since once written.
-    const effective = Math.max(verifiedUntil, s.maxValidExpires ?? 0, s.graceEnd ?? 0);
-    const deadline = (s.uncertainSince ?? effective) + GRACE_MS;
+    const deadline = (s.uncertainSince ?? verifiedUntil) + GRACE_MS;
     if (now < deadline) return { state: "verifying", until: deadline };
     if (now < restoreRefreshUntil && s.refreshRequired) return { state: "verifying", until: restoreRefreshUntil };
     return { state: "uncertain" };
@@ -79,6 +81,12 @@ export function subscriptionState(s: SubscriptionFacts, now: number, restoreRefr
     return { state: "verifying", until: restoreRefreshUntil };
   }
   return { state: "lapsed" };
+}
+
+/** The effective expiry an accepted status confirms: the status's own
+ *  transaction expiry, or Apple's billing grace while status 4 (H1). */
+export function statusConfirmedExpiry(s: SubscriptionFacts): number {
+  return Math.max(s.statusExpiresDate ?? 0, s.status === 4 ? s.graceEnd ?? 0 : 0);
 }
 
 export function effectivePlan(input: PlanInputs): PlanResult {
@@ -132,7 +140,7 @@ interface SubRow {
   expires_date: number | null;
   revoked: number | null;
   is_upgraded: number | null;
-  max_valid_expires: number | null;
+  status_expires_date: number | null;
   grace_end: number | null;
   uncertain_since: number | null;
   refresh_required: number | null;
@@ -146,10 +154,7 @@ export async function readSubscriptionFacts(db: D1Database, otids: string[]): Pr
             t.expires_date,
             CASE WHEN t.transaction_id IS NULL THEN NULL
                  ELSE (t.revocation_signed_at IS NOT NULL AND COALESCE(t.reversal_signed_at, 0) <= t.revocation_signed_at) END AS revoked,
-            t.is_upgraded,
-            (SELECT MAX(x.expires_date) FROM sub_transactions x WHERE x.original_transaction_id = o.value
-               AND x.is_upgraded = 0
-               AND NOT (x.revocation_signed_at IS NOT NULL AND COALESCE(x.reversal_signed_at, 0) <= x.revocation_signed_at)) AS max_valid_expires,
+            t.is_upgraded, s.status_expires_date,
             r.grace_period_expires_date AS grace_end,
             c.uncertain_since, a.refresh_required
        FROM json_each(?) o
@@ -167,7 +172,7 @@ export async function readSubscriptionFacts(db: D1Database, otids: string[]): Pr
       lastTx: r.revoked === null ? null : {
         expiresDate: r.expires_date, revoked: r.revoked === 1, isUpgraded: r.is_upgraded === 1,
       },
-      maxValidExpires: r.max_valid_expires,
+      statusExpiresDate: r.status_expires_date,
       graceEnd: r.grace_end,
       uncertainSince: r.uncertain_since,
       refreshRequired: r.refresh_required === 1,

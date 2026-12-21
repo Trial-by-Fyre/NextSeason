@@ -18,6 +18,8 @@ export interface TxFact {
   signedDate: number;
   /** A verified REFUND_REVERSED notification for this transaction. */
   reversal?: boolean;
+  /** Apple Account binding from Apple's signed transaction info, when present (Q2). */
+  appTransactionId?: string | null;
 }
 
 export interface RenewalFact {
@@ -43,6 +45,11 @@ export interface StatusFact {
   /** The verified last transaction is unrevoked, not superseded and unexpired
    *  (or in Apple's grace): an affirmative status. */
   affirmative: boolean;
+  /** The last transaction's expiry as signed with this status (H1). Stored as
+   *  sub_status.status_expires_date; only an accepted status moves it. */
+  lastExpiresDate?: number | null;
+  /** Notification type, when the source is a notification (M1). */
+  notificationType?: string;
 }
 
 export interface FactSet {
@@ -60,14 +67,28 @@ const nmax = (a: string, b: string) => `(CASE WHEN ${a} IS NULL THEN ${b} WHEN $
 export const REVOKED = (t: string) =>
   `(${t}.revocation_signed_at IS NOT NULL AND COALESCE(${t}.reversal_signed_at, 0) <= ${t}.revocation_signed_at)`;
 
-/** SQL predicate: the subscription is verified Plus right now (§5.5, F7). */
+/** SQL predicate: the subscription is verified Plus right now (§5.5, F7).
+ *  The expiry is the one confirmed by the accepted status, never a later
+ *  transaction fact on its own (H1). */
 export function verifiedPlusSql(otidExpr: string): string {
   return `EXISTS (SELECT 1 FROM sub_status s JOIN sub_transactions t ON t.transaction_id = s.last_transaction_id
       LEFT JOIN sub_renewal r ON r.original_transaction_id = s.original_transaction_id
      WHERE s.original_transaction_id = ${otidExpr} AND s.status IN (1, 4) AND s.confirmed_inactive_at IS NULL
        AND NOT ${REVOKED("t")} AND t.is_upgraded = 0
-       AND (t.expires_date > ${NOW_MS} OR (s.status = 4 AND r.grace_period_expires_date > ${NOW_MS})))`;
+       AND (s.status_expires_date > ${NOW_MS} OR (s.status = 4 AND r.grace_period_expires_date > ${NOW_MS})))`;
 }
+
+/** Marks a subscription for a fresh authoritative status lookup (M1, H3). */
+export function refreshRequiredStatement(db: D1Database, where: string, otid: string): D1PreparedStatement {
+  return db.prepare(
+    `INSERT INTO apple_lookups (original_transaction_id, refresh_required) SELECT ?1, 1 WHERE ${where}
+     ON CONFLICT (original_transaction_id) DO UPDATE SET refresh_required = 1`,
+  ).bind(otid);
+}
+
+/** Notification types whose transaction may be an earlier period, not the
+ *  one currently granting access (M1). */
+const PAST_PERIOD_TYPES = new Set(["REFUND", "REVOKE", "REFUND_REVERSED", "REFUND_DECLINED", "CONSUMPTION_REQUEST"]);
 
 export function subjectsOf(facts: FactSet): string[] {
   const ids = new Set<string>();
@@ -96,8 +117,13 @@ export function endsOrRestoresAccess(facts: FactSet): boolean {
 }
 
 /**
- * Statements merging one fact set. `mode: 'replay'` drops the lookup version
- * check: replay re-merges under the signed-date ordering alone.
+ * Statements merging one fact set. In `mode: 'replay'`, lookup statuses are
+ * not applied at all (H3): live, a lookup status is accepted only under the
+ * in-flight version check, which replay can't reproduce, so replay merges
+ * the lookup's signed transaction and renewal facts and asks for a fresh
+ * lookup instead. A status rejected live therefore can never become
+ * authoritative during recovery. Notification statuses replay as live, under
+ * the signed-date ordering (they never had a version check).
  */
 export function mergeStatements(
   db: D1Database,
@@ -112,9 +138,10 @@ export function mergeStatements(
     out.push(db.prepare(
       `INSERT INTO sub_transactions (transaction_id, original_transaction_id, environment, product_id,
          purchase_date, expires_date, expires_signed_at, revocation_date, revocation_signed_at,
-         reversal_signed_at, is_upgraded, first_seen_signed_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?7 WHERE ${where}
+         reversal_signed_at, is_upgraded, first_seen_signed_at, app_transaction_id)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?7, ?12 WHERE ${where}
        ON CONFLICT (transaction_id) DO UPDATE SET
+         app_transaction_id = COALESCE(sub_transactions.app_transaction_id, excluded.app_transaction_id),
          expires_date = CASE WHEN excluded.expires_signed_at > COALESCE(sub_transactions.expires_signed_at, -1)
                              THEN excluded.expires_date ELSE sub_transactions.expires_date END,
          expires_signed_at = ${nmax("sub_transactions.expires_signed_at", "excluded.expires_signed_at")},
@@ -127,6 +154,7 @@ export function mergeStatements(
     ).bind(
       t.transactionId, t.originalTransactionId, t.environment, t.productId, t.purchaseDate,
       t.expiresDate, t.signedDate, t.revocationDate, revSigned, reversalSigned, t.isUpgraded ? 1 : 0,
+      t.appTransactionId ?? null,
     ));
   }
   for (const r of facts.renewals) {
@@ -148,6 +176,15 @@ export function mergeStatements(
     ));
   }
   for (const s of facts.statuses) {
+    if (mode === "replay" && s.source === "lookup") {
+      out.push(refreshRequiredStatement(db, where, s.originalTransactionId));
+      continue;
+    }
+    if (s.source === "notification" && s.notificationType && PAST_PERIOD_TYPES.has(s.notificationType)) {
+      // The status is current, but the transaction may be an earlier period:
+      // confirm with Apple (M1).
+      out.push(refreshRequiredStatement(db, where, s.originalTransactionId));
+    }
     const versionCheck = mode === "live" && s.source === "lookup" && s.expectedVersion !== undefined;
     if (versionCheck) {
       // A status changed while this lookup was in flight: keep only its signed
@@ -159,14 +196,20 @@ export function mergeStatements(
       ).bind(s.originalTransactionId, s.expectedVersion));
     }
     const affirmative = s.affirmative && (s.status === 1 || s.status === 4) ? 1 : 0;
+    const purchase = (id: string) => `(SELECT purchase_date FROM sub_transactions WHERE transaction_id = ${id})`;
+    const newerTx = `(excluded.last_transaction_id = sub_status.last_transaction_id
+      OR COALESCE(${purchase("excluded.last_transaction_id")}, 0) >= COALESCE(${purchase("sub_status.last_transaction_id")}, 0))`;
     out.push(db.prepare(
       `INSERT INTO sub_status (original_transaction_id, status, status_signed_at, last_transaction_id,
-         confirmed_inactive_at, version, status_order_key, status_source)
-       SELECT ?1, ?2, ?3, ?4, CASE WHEN ?2 IN ${INACTIVE} THEN ${NOW_MS} END, 1, ?3, ?5
-        WHERE ${where} ${versionCheck ? "AND ?7 = 0" : ""}
+         confirmed_inactive_at, version, status_order_key, status_source, status_expires_date)
+       SELECT ?1, ?2, ?3, ?4, CASE WHEN ?2 IN ${INACTIVE} THEN ${NOW_MS} END, 1, ?3, ?5, ?8
+        WHERE ${where}
        ON CONFLICT (original_transaction_id) DO UPDATE SET
          status = excluded.status, status_signed_at = excluded.status_signed_at,
-         last_transaction_id = excluded.last_transaction_id,
+         -- M1: a status carrying an earlier period's transaction (a refund of
+         -- a past renewal) keeps the transaction that currently grants access.
+         last_transaction_id = CASE WHEN ${newerTx} THEN excluded.last_transaction_id ELSE sub_status.last_transaction_id END,
+         status_expires_date = CASE WHEN ${newerTx} THEN excluded.status_expires_date ELSE sub_status.status_expires_date END,
          status_order_key = excluded.status_order_key, status_source = excluded.status_source,
          version = sub_status.version + 1,
          confirmed_inactive_at = CASE
@@ -180,7 +223,7 @@ export function mergeStatements(
     ).bind(
       s.originalTransactionId, s.status, s.orderKey, s.lastTransactionId,
       s.source === "notification" ? "notification" : "lookup", affirmative,
-      ...(versionCheck ? [s.expectedVersion] : []),
+      versionCheck ? s.expectedVersion : null, s.lastExpiresDate ?? null,
     ));
     if (affirmative) {
       // An authoritative affirmative status signed after a revocation of the

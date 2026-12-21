@@ -121,6 +121,7 @@ export async function lookupStatus(deps: LookupDeps, otid: string, options: { fo
       facts.statuses.push({
         originalTransactionId: otid, status: item.status, lastTransactionId: tx.transactionId,
         orderKey: renewal.signedDate, source: "lookup", expectedVersion: state.version ?? 0, affirmative,
+        lastExpiresDate: tx.expiresDate,
       });
     }
   } catch (error) {

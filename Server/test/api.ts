@@ -98,8 +98,11 @@ export class FakeApple implements AppleApi {
 
 export class FakeStoreKit implements StoreKitVerifier {
   verifications = 0;
+  /** Runs while an AppTransaction is being verified (race tests). */
+  during?: () => Promise<void>;
   async appTransaction(jws: string): Promise<VerifiedAppTransaction> {
     this.verifications++;
+    await this.during?.();
     return readFake<VerifiedAppTransaction>(jws);
   }
   async transaction(jws: string): Promise<VerifiedTransaction> {

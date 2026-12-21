@@ -29,6 +29,13 @@ export function eligibleSql(kind: string): string {
     : `EXISTS (SELECT 1 FROM complimentary_claims WHERE id = ?2 AND status = 'approved' AND revoked_at IS NULL)`;
 }
 
+/** SQL predicate: Apple hasn't bound any transaction of this subscription
+ *  to an Apple Account other than `atidExpr` (Q2). */
+export function noConflictingAccountSql(otidExpr: string, atidExpr: string): string {
+  return `NOT EXISTS (SELECT 1 FROM sub_transactions WHERE original_transaction_id = ${otidExpr}
+      AND app_transaction_id IS NOT NULL AND app_transaction_id <> ${atidExpr})`;
+}
+
 /**
  * Admission statements. Parameters are always bound as
  * ?1 kind, ?2 entitlement, ?3 installation, ?4 app_transaction_id, ?5 displacement row ID.
@@ -41,7 +48,12 @@ export function admissionStatements(db: D1Database, where: string, req: Admissio
   const eligible = eligibleSql(req.kind);
   const requesterEffective = `EXISTS (SELECT 1 FROM entitlement_links WHERE entitlement_kind = ?1
       AND entitlement_id = ?2 AND installation_id = ?3 AND state = 'effective')`;
-  const requesterLive = `EXISTS (SELECT 1 FROM installations WHERE id = ?3 AND status IN ${LIVE})`;
+  // H2: the requester's Apple Account is checked inside this batch, so an
+  // account change committed by a concurrent request is always seen. Q2: a
+  // subscription Apple has bound to a different account never links.
+  const accountOk = `EXISTS (SELECT 1 FROM installations WHERE id = ?3 AND app_transaction_id IS ?4)`
+    + (req.kind === "subscription" ? ` AND ${noConflictingAccountSql("?2", "?4")}` : "");
+  const requesterLive = `EXISTS (SELECT 1 FROM installations WHERE id = ?3 AND status IN ${LIVE}) AND ${accountOk}`;
   const liveEffective = `(SELECT COUNT(*) FROM entitlement_links l JOIN installations i ON i.id = l.installation_id
       WHERE l.entitlement_kind = ?1 AND l.entitlement_id = ?2 AND l.state = 'effective'
         AND i.status IN ${LIVE} AND l.installation_id <> ?3)`;

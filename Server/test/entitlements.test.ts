@@ -62,7 +62,7 @@ describe("evidence", () => {
     const a = await c.register();
     const b = await c.register();
     c.services.apple.setActive("S1");
-    const [x, y] = await Promise.all([evidence(c, a, "A", ["S1"]), evidence(c, b, "B", ["S1"])]);
+    const [x, y] = await Promise.all([evidence(c, a, "A", ["S1"]), evidence(c, b, "A", ["S1"])]);
     expect([x.status, y.status].sort()).toEqual([200, 200]);
     expect(c.services.apple.calls).toEqual(["S1"]);
   });
@@ -233,7 +233,7 @@ describe("plan rules (pure)", () => {
   const base: SubscriptionFacts = {
     originalTransactionId: "S1", status: 1, confirmedInactiveAt: null,
     lastTx: { expiresDate: now + DAY, revoked: false, isUpgraded: false },
-    maxValidExpires: now + DAY, graceEnd: null, uncertainSince: null, refreshRequired: false,
+    statusExpiresDate: now + DAY, graceEnd: null, uncertainSince: null, refreshRequired: false,
   };
   const plan = (s: SubscriptionFacts, restore = 0) => effectivePlan({
     links: [{ kind: "subscription", entitlementId: "S1", state: "effective" }],
@@ -243,16 +243,16 @@ describe("plan rules (pure)", () => {
   it("verified while unexpired", () => expect(plan(base)).toMatchObject({ plan: "plus", reason: "verified" }));
 
   it("P2-35, P2-36: just past expiry with no newer fact: plus / verifying until expiry + 72 h", () => {
-    const expired = { ...base, lastTx: { ...base.lastTx!, expiresDate: now - 1000 }, maxValidExpires: now - 1000 };
+    const expired = { ...base, lastTx: { ...base.lastTx!, expiresDate: now - 1000 }, statusExpiresDate: now - 1000 };
     expect(plan(expired)).toMatchObject({ plan: "plus", reason: "verifying", validUntil: now - 1000 + GRACE_MS });
-    const late = { ...expired, lastTx: { ...expired.lastTx!, expiresDate: now - GRACE_MS - 1 }, maxValidExpires: now - GRACE_MS - 1 };
+    const late = { ...expired, lastTx: { ...expired.lastTx!, expiresDate: now - GRACE_MS - 1 }, statusExpiresDate: now - GRACE_MS - 1 };
     expect(plan(late)).toMatchObject({ plan: "free", reason: "uncertain" });
   });
 
   it("P2-52: the grace deadline is pinned by uncertain_since", () => {
-    const expired = { ...base, lastTx: { ...base.lastTx!, expiresDate: now + 1000 - GRACE_MS }, maxValidExpires: now + 5 * DAY, uncertainSince: now - GRACE_MS - 1 };
-    // Repeated expiry updates without an affirmative status moved
-    // maxValidExpires forward, but the deadline stays pinned (F6).
+    const expired = { ...base, lastTx: { ...base.lastTx!, expiresDate: now + 5 * DAY }, statusExpiresDate: now + 1000 - GRACE_MS, uncertainSince: now - GRACE_MS - 1 };
+    // Repeated expiry updates without an affirmative status moved the
+    // transaction's expiry forward, but the deadline stays pinned (F6, H1).
     expect(subscriptionState(expired, now, 0).state).toBe("uncertain");
     const unpinned = { ...expired, uncertainSince: null };
     expect(subscriptionState(unpinned, now, 0).state).toBe("verifying");
@@ -264,7 +264,7 @@ describe("plan rules (pure)", () => {
   });
 
   it("P2-10: an unknown subscription inside the no-downgrade window stays Plus (verifying)", () => {
-    const unknownNow = { ...base, status: 2, lastTx: { ...base.lastTx!, expiresDate: now - DAY }, refreshRequired: true };
+    const unknownNow = { ...base, status: 2, lastTx: { ...base.lastTx!, expiresDate: now - DAY }, statusExpiresDate: now - DAY, refreshRequired: true };
     expect(plan(unknownNow, now + DAY)).toMatchObject({ plan: "plus", reason: "verifying" });
     expect(plan(unknownNow, 0)).toMatchObject({ plan: "free", reason: "lapsed" });
   });

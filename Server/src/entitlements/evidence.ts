@@ -11,7 +11,7 @@ import { ApiError, badRequest, guardError, json, subjectBusy, unavailable } from
 import { reserveVerifications } from "../identity/verifications";
 import { installationGuard, commit } from "../security/live";
 import { emptyFacts, type FactSet } from "./facts";
-import { admissionStatements, unlinkOtherAccounts, type AdmissionRequest } from "./links";
+import { admissionStatements, noConflictingAccountSql, unlinkOtherAccounts, type AdmissionRequest } from "./links";
 import { lookupDoneStatement, lookupStatus } from "./lookup";
 import { mergeFactsBatch } from "./merge";
 import { computePlan } from "./plan";
@@ -129,17 +129,28 @@ export async function handleEvidence(rc: RequestContext): Promise<Response> {
     }
   }
 
+  // Q2: Apple's own signed transaction info (from the device, a lookup or a
+  // notification, persisted on sub_transactions) must not bind a submitted
+  // subscription to a different Apple Account. Apple's facts are merged above
+  // either way; only this installation's links are refused.
+  if (otids.length > 0) {
+    const conflict = await rc.env.DB.prepare(
+      `SELECT 1 AS x FROM json_each(?1) o WHERE NOT ${noConflictingAccountSql("o.value", "?2")} LIMIT 1`,
+    ).bind(JSON.stringify(otids), app.appTransactionId).first();
+    if (conflict) throw new ApiError(400, "evidence_invalid");
+  }
+
   // Installation-specific changes, guarded by the evidence revision (F5).
-  const recorded = auth.appTransactionId;
-  const sameAccount = recorded === app.appTransactionId;
-  const mayLink = complete || sameAccount;
+  // Whether this installation's Apple Account allows linking is decided
+  // inside the batch (H2): a partial submission links only while the
+  // installation's account is still this AppTransaction's.
   const claim = await rc.env.DB.prepare(
     `SELECT id FROM complimentary_claims WHERE backend = ? AND app_transaction_id = ? AND status = 'approved' AND revoked_at IS NULL`,
   ).bind(rc.env.BACKEND, app.appTransactionId).first<{ id: string }>();
-  const admissions: AdmissionRequest[] = mayLink ? [
+  const admissions: AdmissionRequest[] = [
     ...otids.map((otid) => ({ kind: "subscription" as const, entitlementId: otid, installationId: auth.installationId, appTransactionId: app.appTransactionId })),
     ...(claim ? [{ kind: "complimentary" as const, entitlementId: claim.id, installationId: auth.installationId, appTransactionId: app.appTransactionId }] : []),
-  ] : [];
+  ];
   const db = rc.env.DB;
   await revisionGuardedCommit(rc, revision, requestHash, (where) => [
     ...(complete ? [

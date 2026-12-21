@@ -55,7 +55,7 @@ export function tx(p: Partial<VerifiedTransaction> & { originalTransactionId: st
 export function renewal(p: Partial<VerifiedRenewal> & { originalTransactionId: string }): VerifiedRenewal {
   return {
     autoRenewStatus: 1, expirationIntent: null, isInBillingRetryPeriod: false, gracePeriodExpiresDate: null,
-    signedDate: Date.now(), environment: "Xcode", ...p,
+    signedDate: Date.now(), environment: "Xcode", appTransactionId: null, ...p,
   };
 }
 

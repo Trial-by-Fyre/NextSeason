@@ -165,15 +165,18 @@ export async function journalFinish(
   seq: number | number[],
   outcome: "committed" | "failed",
   journalFence: string,
+  /** seq → the operation's detail_json (H3), written with the outcome. */
+  details: Record<number, string> = {},
 ): Promise<boolean> {
   const seqs = Array.isArray(seq) ? seq : [seq];
   const result = await journal
     .prepare(
       `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS},
-              last_applied_at = CASE WHEN ?1 = 'committed' THEN ${NOW_MS} ELSE last_applied_at END
+              last_applied_at = CASE WHEN ?1 = 'committed' THEN ${NOW_MS} ELSE last_applied_at END,
+              detail_json = COALESCE(json_extract(?4, '$."' || seq || '"'), detail_json)
         WHERE seq IN (SELECT value FROM json_each(?2)) AND outcome = 'pending' AND ${gate.replace("?", "?3")}`,
     )
-    .bind(outcome, JSON.stringify(seqs), journalFence)
+    .bind(outcome, JSON.stringify(seqs), journalFence, JSON.stringify(details))
     .run();
   return result.meta.changes > 0;
 }
@@ -233,11 +236,20 @@ export async function runJournaled(
   const outcome = await guardedBatch(db, ctx, (g) => {
     const statements = build(g, opIds);
     dependentCount = statements.length;
-    return [...statements, ...list.map((entry, i) => securityOpStatement(db, g, opIds[i]!, entry))];
+    // The receipts go first, so an effect can record its outcome detail on
+    // its own receipt (H3), as replayOperation already orders them.
+    return [...list.map((entry, i) => securityOpStatement(db, g, opIds[i]!, entry)), ...statements];
   }, options);
-  await journalFinish(journal, begun.seqs, outcome.ok ? "committed" : "failed", journalFence);
+  const details: Record<number, string> = {};
+  if (outcome.ok) {
+    for (const [i, opId] of opIds.entries()) {
+      const detail = (await operationReceipt(db, opId))?.detail;
+      if (detail) details[begun.seqs[i]!] = detail;
+    }
+  }
+  await journalFinish(journal, begun.seqs, outcome.ok ? "committed" : "failed", journalFence, details);
   if (!outcome.ok) return { ...outcome, opId: opIds[0]!, opIds };
-  return { ok: true, results: outcome.results.slice(0, dependentCount), opId: opIds[0]!, opIds };
+  return { ok: true, results: outcome.results.slice(list.length, list.length + dependentCount), opId: opIds[0]!, opIds };
 }
 
 /** Did this specific operation commit in the main database? (F2) */
@@ -247,9 +259,14 @@ export async function operationCommitted(db: D1Database, opId: string): Promise<
 
 /** The receipt's commit time, or null when the operation isn't present. */
 export async function operationCommittedAt(db: D1Database, opId: string): Promise<number | null> {
-  const row = await db.prepare(`SELECT committed_at FROM security_ops WHERE op_id = ?`).bind(opId)
-    .first<{ committed_at: number }>();
-  return row?.committed_at ?? null;
+  return (await operationReceipt(db, opId))?.committedAt ?? null;
+}
+
+/** The receipt: commit time and the outcome detail its batch recorded (H3). */
+export async function operationReceipt(db: D1Database, opId: string): Promise<{ committedAt: number; detail: string | null } | null> {
+  const row = await db.prepare(`SELECT committed_at, detail_json FROM security_ops WHERE op_id = ?`).bind(opId)
+    .first<{ committed_at: number; detail_json: string | null }>();
+  return row ? { committedAt: row.committed_at, detail: row.detail_json } : null;
 }
 
 /**
@@ -286,26 +303,28 @@ export async function resolvePending(
 
   const tally = { committed: 0, failed: 0 };
   for (const row of results) {
-    const committedAt = await operationCommittedAt(db, row.op_id);
+    const receipt = await operationReceipt(db, row.op_id);
+    const committedAt = receipt?.committedAt ?? null;
+    const detail = receipt?.detail ?? null;
     const outcome = committedAt !== null ? "committed" : "failed";
     await options.beforeDecide?.();
     const statement = options.runbookWindow
       ? journal
           .prepare(
-            `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS}, last_applied_at = ?4
+            `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS}, last_applied_at = ?4, detail_json = ?5
               WHERE seq = ?2 AND outcome = 'pending'
                 AND (SELECT maintenance_mode FROM flags WHERE id = 1) = 1
                 AND (SELECT runbook_step FROM flags WHERE id = 1) = 1
                 AND (SELECT restore_detected_at FROM flags WHERE id = 1) IS NULL
                 AND (SELECT journal_fence FROM flags WHERE id = 1) = ?3`,
           )
-          .bind(outcome, row.seq, flags.journalFence, committedAt)
+          .bind(outcome, row.seq, flags.journalFence, committedAt, detail)
       : journal
           .prepare(
-            `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS}, last_applied_at = ?4
+            `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS}, last_applied_at = ?4, detail_json = ?5
               WHERE seq = ?2 AND outcome = 'pending' AND ${gate.replace("?", "?3")}`,
           )
-          .bind(outcome, row.seq, flags.journalFence, committedAt);
+          .bind(outcome, row.seq, flags.journalFence, committedAt, detail);
     const result = await statement.run();
     if (result.meta.changes > 0) tally[outcome]++;
   }

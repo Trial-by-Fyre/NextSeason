@@ -30,6 +30,8 @@ export interface RenewalFact {
   gracePeriodExpiresDate: number | null;
   signedDate: number;
   source: "notification" | "api";
+  /** Apple Account binding from Apple's signed renewal info (Q2). */
+  appTransactionId?: string | null;
 }
 
 export interface StatusFact {
@@ -50,6 +52,9 @@ export interface StatusFact {
   lastExpiresDate?: number | null;
   /** Notification type, when the source is a notification (M1). */
   notificationType?: string;
+  /** Apple's billing grace end from the renewal info signed with this
+   *  status (H1). Stored as sub_status.status_grace_expires_date. */
+  graceExpiresDate?: number | null;
 }
 
 export interface FactSet {
@@ -72,10 +77,9 @@ export const REVOKED = (t: string) =>
  *  transaction fact on its own (H1). */
 export function verifiedPlusSql(otidExpr: string): string {
   return `EXISTS (SELECT 1 FROM sub_status s JOIN sub_transactions t ON t.transaction_id = s.last_transaction_id
-      LEFT JOIN sub_renewal r ON r.original_transaction_id = s.original_transaction_id
      WHERE s.original_transaction_id = ${otidExpr} AND s.status IN (1, 4) AND s.confirmed_inactive_at IS NULL
        AND NOT ${REVOKED("t")} AND t.is_upgraded = 0
-       AND (s.status_expires_date > ${NOW_MS} OR (s.status = 4 AND r.grace_period_expires_date > ${NOW_MS})))`;
+       AND (s.status_expires_date > ${NOW_MS} OR (s.status = 4 AND s.status_grace_expires_date > ${NOW_MS})))`;
 }
 
 /** Marks a subscription for a fresh authoritative status lookup (M1, H3). */
@@ -116,20 +120,41 @@ export function endsOrRestoresAccess(facts: FactSet): boolean {
     facts.statuses.some((s) => [2, 3, 5].includes(s.status) || s.affirmative);
 }
 
+/** Replay's view of one journaled lookup status (H3). */
+export type LookupAcceptance = "accepted" | "rejected" | "unknown";
+
+/** Reads the outcome detail a journaled merge recorded on its receipt. */
+export function lookupAcceptance(detail: string | null, index: number): LookupAcceptance {
+  if (!detail) return "unknown";
+  try {
+    const v = (JSON.parse(detail) as Record<string, unknown>)[`a${index}`];
+    return v === 1 ? "accepted" : v === 0 ? "rejected" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 /**
- * Statements merging one fact set. In `mode: 'replay'`, lookup statuses are
- * not applied at all (H3): live, a lookup status is accepted only under the
- * in-flight version check, which replay can't reproduce, so replay merges
- * the lookup's signed transaction and renewal facts and asks for a fresh
- * lookup instead. A status rejected live therefore can never become
- * authoritative during recovery. Notification statuses replay as live, under
- * the signed-date ordering (they never had a version check).
+ * Statements merging one fact set.
+ *
+ * Lookup statuses and replay (H3, F9, §4.4). Live, a lookup status is
+ * accepted only under the in-flight version check (F6). When the merge is
+ * journaled, the same batch records on the operation's receipt whether each
+ * lookup status was accepted (`security_ops.detail_json`, `a<i>` = 1 or 0),
+ * and the journal row copies it when finalized. Replay then:
+ * - applies an accepted lookup status (ordering only: it was the newest then);
+ * - never applies a rejected one;
+ * - when the outcome is unknown (an uncertain row, or one finalized without
+ *   detail), fails closed: applies it only if it ends access (2, 3, 5).
+ * Every replayed lookup status also asks for a fresh lookup. Notification
+ * statuses replay as live, under the signed-date ordering.
  */
 export function mergeStatements(
   db: D1Database,
   where: string,
   facts: FactSet,
   mode: "live" | "replay" = "live",
+  journaled?: { opId: string; detail: string | null },
 ): D1PreparedStatement[] {
   const out: D1PreparedStatement[] = [];
   for (const t of facts.transactions) {
@@ -160,9 +185,10 @@ export function mergeStatements(
   for (const r of facts.renewals) {
     out.push(db.prepare(
       `INSERT INTO sub_renewal (original_transaction_id, auto_renew_status, expiration_intent,
-         is_in_billing_retry, grace_period_expires_date, signed_at, source)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE ${where}
+         is_in_billing_retry, grace_period_expires_date, signed_at, source, app_transaction_id)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE ${where}
        ON CONFLICT (original_transaction_id) DO UPDATE SET
+         app_transaction_id = COALESCE(sub_renewal.app_transaction_id, excluded.app_transaction_id),
          auto_renew_status = excluded.auto_renew_status, expiration_intent = excluded.expiration_intent,
          is_in_billing_retry = excluded.is_in_billing_retry,
          grace_period_expires_date = excluded.grace_period_expires_date,
@@ -172,13 +198,15 @@ export function mergeStatements(
     ).bind(
       r.originalTransactionId, r.autoRenewStatus, r.expirationIntent,
       r.isInBillingRetryPeriod === null ? null : r.isInBillingRetryPeriod ? 1 : 0,
-      r.gracePeriodExpiresDate, r.signedDate, r.source,
+      r.gracePeriodExpiresDate, r.signedDate, r.source, r.appTransactionId ?? null,
     ));
   }
-  for (const s of facts.statuses) {
+  for (const [index, s] of facts.statuses.entries()) {
     if (mode === "replay" && s.source === "lookup") {
       out.push(refreshRequiredStatement(db, where, s.originalTransactionId));
-      continue;
+      const acceptance = lookupAcceptance(journaled?.detail ?? null, index);
+      const endsAccess = [2, 3, 5].includes(s.status);
+      if (acceptance === "rejected" || (acceptance === "unknown" && !endsAccess)) continue;
     }
     if (s.source === "notification" && s.notificationType && PAST_PERIOD_TYPES.has(s.notificationType)) {
       // The status is current, but the transaction may be an earlier period:
@@ -201,8 +229,8 @@ export function mergeStatements(
       OR COALESCE(${purchase("excluded.last_transaction_id")}, 0) >= COALESCE(${purchase("sub_status.last_transaction_id")}, 0))`;
     out.push(db.prepare(
       `INSERT INTO sub_status (original_transaction_id, status, status_signed_at, last_transaction_id,
-         confirmed_inactive_at, version, status_order_key, status_source, status_expires_date)
-       SELECT ?1, ?2, ?3, ?4, CASE WHEN ?2 IN ${INACTIVE} THEN ${NOW_MS} END, 1, ?3, ?5, ?8
+         confirmed_inactive_at, version, status_order_key, status_source, status_expires_date, status_grace_expires_date)
+       SELECT ?1, ?2, ?3, ?4, CASE WHEN ?2 IN ${INACTIVE} THEN ${NOW_MS} END, 1, ?3, ?5, ?8, ?9
         WHERE ${where}
        ON CONFLICT (original_transaction_id) DO UPDATE SET
          status = excluded.status, status_signed_at = excluded.status_signed_at,
@@ -210,6 +238,8 @@ export function mergeStatements(
          -- a past renewal) keeps the transaction that currently grants access.
          last_transaction_id = CASE WHEN ${newerTx} THEN excluded.last_transaction_id ELSE sub_status.last_transaction_id END,
          status_expires_date = CASE WHEN ${newerTx} THEN excluded.status_expires_date ELSE sub_status.status_expires_date END,
+         -- H1: billing grace is pinned with the accepted status, like the expiry.
+         status_grace_expires_date = excluded.status_grace_expires_date,
          status_order_key = excluded.status_order_key, status_source = excluded.status_source,
          version = sub_status.version + 1,
          confirmed_inactive_at = CASE
@@ -223,8 +253,18 @@ export function mergeStatements(
     ).bind(
       s.originalTransactionId, s.status, s.orderKey, s.lastTransactionId,
       s.source === "notification" ? "notification" : "lookup", affirmative,
-      versionCheck ? s.expectedVersion : null, s.lastExpiresDate ?? null,
+      versionCheck ? s.expectedVersion : null, s.lastExpiresDate ?? null, s.graceExpiresDate ?? null,
     ));
+    if (journaled && s.source === "lookup") {
+      // H3: record on this operation's receipt whether the status was
+      // accepted, in the same batch as the decision.
+      out.push(db.prepare(
+        `UPDATE security_ops SET detail_json = json_set(COALESCE(detail_json, '{}'), '$.a${index}',
+           CASE WHEN EXISTS (SELECT 1 FROM sub_status WHERE original_transaction_id = ?2 AND status_order_key = ?3
+                              AND status = ?4 AND status_source = 'lookup') THEN 1 ELSE 0 END)
+          WHERE op_id = ?1 AND ${where}`,
+      ).bind(journaled.opId, s.originalTransactionId, s.orderKey, s.status));
+    }
     if (affirmative) {
       // An authoritative affirmative status signed after a revocation of the
       // same transaction reinstates it (spec rule 3), and clears the pinned

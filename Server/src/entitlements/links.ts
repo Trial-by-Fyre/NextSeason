@@ -29,11 +29,22 @@ export function eligibleSql(kind: string): string {
     : `EXISTS (SELECT 1 FROM complimentary_claims WHERE id = ?2 AND status = 'approved' AND revoked_at IS NULL)`;
 }
 
-/** SQL predicate: Apple hasn't bound any transaction of this subscription
- *  to an Apple Account other than `atidExpr` (Q2). */
+/** SQL predicate: Apple hasn't bound this subscription (any signed
+ *  transaction or renewal info) to an Apple Account other than `atidExpr`
+ *  (Q2). With no binding, or a NULL `atidExpr`, it holds (compatibility). */
 export function noConflictingAccountSql(otidExpr: string, atidExpr: string): string {
-  return `NOT EXISTS (SELECT 1 FROM sub_transactions WHERE original_transaction_id = ${otidExpr}
-      AND app_transaction_id IS NOT NULL AND app_transaction_id <> ${atidExpr})`;
+  return `(NOT EXISTS (SELECT 1 FROM sub_transactions WHERE original_transaction_id = ${otidExpr}
+      AND app_transaction_id IS NOT NULL AND app_transaction_id <> ${atidExpr})
+    AND NOT EXISTS (SELECT 1 FROM sub_renewal WHERE original_transaction_id = ${otidExpr}
+      AND app_transaction_id IS NOT NULL AND app_transaction_id <> ${atidExpr}))`;
+}
+
+/** SQL predicate on a link alias `l` joined to its installation `i`: the link
+ *  still belongs to the account Apple binds its subscription to (Q2). A link
+ *  that doesn't neither grants Plus nor holds a slot. */
+export function linkAccountOkSql(l: string, i: string): string {
+  return `(${l}.entitlement_kind <> 'subscription'
+    OR ${noConflictingAccountSql(`${l}.entitlement_id`, `COALESCE(${l}.app_transaction_id, ${i}.app_transaction_id)`)})`;
 }
 
 /**
@@ -56,7 +67,7 @@ export function admissionStatements(db: D1Database, where: string, req: Admissio
   const requesterLive = `EXISTS (SELECT 1 FROM installations WHERE id = ?3 AND status IN ${LIVE}) AND ${accountOk}`;
   const liveEffective = `(SELECT COUNT(*) FROM entitlement_links l JOIN installations i ON i.id = l.installation_id
       WHERE l.entitlement_kind = ?1 AND l.entitlement_id = ?2 AND l.state = 'effective'
-        AND i.status IN ${LIVE} AND l.installation_id <> ?3)`;
+        AND i.status IN ${LIVE} AND l.installation_id <> ?3 AND ${linkAccountOkSql("l", "i")})`;
   // beta: sandbox_store_build installations are capped at 20 holding links (§5.5).
   const sandboxOk = `(COALESCE((SELECT class FROM installations WHERE id = ?3), '') <> 'sandbox_store_build'
       OR (SELECT COUNT(DISTINCT l.installation_id) FROM entitlement_links l JOIN installations i ON i.id = l.installation_id
@@ -92,7 +103,7 @@ export function admissionStatements(db: D1Database, where: string, req: Admissio
        SELECT ?5, ?1, ?2, ${NOW_MS},
               (SELECT l.installation_id FROM entitlement_links l JOIN installations i ON i.id = l.installation_id
                 WHERE l.entitlement_kind = ?1 AND l.entitlement_id = ?2 AND l.state = 'effective'
-                  AND i.status IN ${LIVE} AND l.installation_id <> ?3
+                  AND i.status IN ${LIVE} AND l.installation_id <> ?3 AND ${linkAccountOkSql("l", "i")}
                 ORDER BY i.last_contact_at ASC, l.installation_id ASC LIMIT 1),
               ?3
         WHERE ${where} AND ${requesterLive} AND ${attested} AND ${eligible} AND ${sandboxOk}

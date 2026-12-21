@@ -23,11 +23,12 @@ interface Candidate {
   action: string;
   outcome: string;
   payload_json: string;
+  detail_json: string | null;
 }
 
 /** Candidate selection (F3): committed rows applied within the last 31 days,
  *  and every unreviewed uncertain row whatever its age, in seq order. */
-export const CANDIDATES_SQL = `SELECT seq, op_id, subject, action, outcome, payload_json FROM journal
+export const CANDIDATES_SQL = `SELECT seq, op_id, subject, action, outcome, payload_json, detail_json FROM journal
   WHERE seq > ?1 AND ((outcome = 'committed' AND last_applied_at >= ${NOW_MS} - ${REPLAY_WINDOW_MS})
                       OR (outcome = 'uncertain' AND reviewed_at IS NULL))
   ORDER BY seq LIMIT ?2`;
@@ -80,7 +81,7 @@ export async function runReplayJob(env: Env, options: ReplayRunOptions = {}): Pr
         result = "not_applied_uncertain"; // fail closed; listed for the owner's review
       } else {
         const r = await replayOperation(env.DB, ctx, { op_id: c.op_id, subject: c.subject, action: c.action }, (cond) =>
-          effectStatements({ db: env.DB, where: cond, opId: c.op_id, subject: c.subject, backend: env.BACKEND, mode: "replay" },
+          effectStatements({ db: env.DB, where: cond, opId: c.op_id, subject: c.subject, backend: env.BACKEND, mode: "replay", detail: c.detail_json },
             c.action, payload));
         if (r !== "applied" && r !== "skipped") {
           log("replay_aborted", { reason: r });

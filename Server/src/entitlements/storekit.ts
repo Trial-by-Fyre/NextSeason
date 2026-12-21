@@ -33,6 +33,8 @@ export interface VerifiedRenewal {
   gracePeriodExpiresDate: number | null;
   signedDate: number;
   environment: string;
+  /** Apple Account binding from Apple's signed renewal info, when present (Q2). */
+  appTransactionId?: string | null;
 }
 
 export interface VerifiedAppTransaction {
@@ -194,6 +196,7 @@ export function storeKitVerifierFor(options: {
         isInBillingRetryPeriod: typeof d.isInBillingRetryPeriod === "boolean" ? d.isInBillingRetryPeriod : null,
         gracePeriodExpiresDate: num(d.gracePeriodExpiresDate),
         environment: String(d.environment),
+        appTransactionId: str((d as { appTransactionId?: unknown }).appTransactionId),
       };
     },
     async notification(signedPayload) {

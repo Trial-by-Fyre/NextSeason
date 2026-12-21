@@ -36,6 +36,7 @@ async function notificationFacts(services: Services, n: VerifiedNotification, no
       originalTransactionId: tx.originalTransactionId, status: n.status, lastTransactionId: tx.transactionId,
       orderKey: n.signedDate, source: "notification", affirmative,
       lastExpiresDate: tx.expiresDate, notificationType: n.notificationType,
+      graceExpiresDate: renewal?.gracePeriodExpiresDate ?? null,
     });
   }
   return facts;

@@ -22,6 +22,9 @@ export interface EffectContext {
   subject: string;
   backend: string;
   mode: "live" | "replay";
+  /** Replay only: the journal row's outcome detail (H3); null when unknown,
+   *  for example an uncertain row or one finalized without it. */
+  detail?: string | null;
 }
 
 export type Payload = Record<string, unknown>;
@@ -365,7 +368,7 @@ export const CATALOG: Record<string, ActionDef> = {
   apple_fact: {
     applyWhenUncertain: () => true,
     effect: (c, p) => [
-      ...mergeStatements(c.db, c.where, p.facts as FactSet, c.mode),
+      ...mergeStatements(c.db, c.where, p.facts as FactSet, c.mode, { opId: c.opId, detail: c.detail ?? null }),
       ...selfRecord(c.db, c.where, c.subject, c.opId),
     ],
     missingRow: () => [], // the merge upserts the fact rows

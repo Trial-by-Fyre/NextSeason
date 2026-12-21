@@ -2,6 +2,8 @@
 // unit-tested against every spec row; the reader below gathers its inputs.
 // Derived, never authoritative when stored.
 
+import { linkAccountOkSql } from "./links";
+
 export const GRACE_MS = 72 * 60 * 60 * 1000;
 
 export type PlanReason =
@@ -20,6 +22,8 @@ export interface SubscriptionFacts {
    *  confirmed by the accepted Apple status (H1). A transaction fact alone
    *  (client JWS, history) never moves it. */
   statusExpiresDate: number | null;
+  /** sub_status.status_grace_expires_date: Apple's billing grace end as
+   *  signed with the accepted status (H1); used only while status is 4. */
   graceEnd: number | null;
   uncertainSince: number | null;
   refreshRequired: boolean;
@@ -155,12 +159,11 @@ export async function readSubscriptionFacts(db: D1Database, otids: string[]): Pr
             CASE WHEN t.transaction_id IS NULL THEN NULL
                  ELSE (t.revocation_signed_at IS NOT NULL AND COALESCE(t.reversal_signed_at, 0) <= t.revocation_signed_at) END AS revoked,
             t.is_upgraded, s.status_expires_date,
-            r.grace_period_expires_date AS grace_end,
+            s.status_grace_expires_date AS grace_end,
             c.uncertain_since, a.refresh_required
        FROM json_each(?) o
        LEFT JOIN sub_status s ON s.original_transaction_id = o.value
        LEFT JOIN sub_transactions t ON t.transaction_id = s.last_transaction_id
-       LEFT JOIN sub_renewal r ON r.original_transaction_id = o.value
        LEFT JOIN entitlement_counters c ON c.entitlement_kind = 'subscription' AND c.entitlement_id = o.value
        LEFT JOIN apple_lookups a ON a.original_transaction_id = o.value`,
   ).bind(JSON.stringify(otids)).all<SubRow>();
@@ -193,8 +196,12 @@ export async function computePlan(
   now: number,
   restoreRefreshUntil: number,
 ): Promise<InstallationPlanContext> {
+  // Q2: a link whose subscription Apple has since bound to another account
+  // no longer grants anything (it also holds no slot, see links.ts).
   const { results: links } = await db.prepare(
-    `SELECT entitlement_kind AS kind, entitlement_id AS entitlementId, state FROM entitlement_links WHERE installation_id = ?`,
+    `SELECT l.entitlement_kind AS kind, l.entitlement_id AS entitlementId, l.state
+       FROM entitlement_links l JOIN installations i ON i.id = l.installation_id
+      WHERE l.installation_id = ? AND ${linkAccountOkSql("l", "i")}`,
   ).bind(installationId).all<LinkInput>();
   const subIds = links.filter((l) => l.kind === "subscription").map((l) => l.entitlementId);
   const claimIds = links.filter((l) => l.kind === "complimentary").map((l) => l.entitlementId);

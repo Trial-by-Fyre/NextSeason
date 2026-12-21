@@ -200,6 +200,13 @@ export function mergeStatements(
       r.isInBillingRetryPeriod === null ? null : r.isInBillingRetryPeriod ? 1 : 0,
       r.gracePeriodExpiresDate, r.signedDate, r.source, r.appTransactionId ?? null,
     ));
+    if (r.appTransactionId) {
+      // Q2: a binding is kept even from a renewal older than the stored one.
+      out.push(db.prepare(
+        `UPDATE sub_renewal SET app_transaction_id = ?2
+          WHERE original_transaction_id = ?1 AND app_transaction_id IS NULL AND ${where}`,
+      ).bind(r.originalTransactionId, r.appTransactionId));
+    }
   }
   for (const [index, s] of facts.statuses.entries()) {
     if (mode === "replay" && s.source === "lookup") {
@@ -224,13 +231,15 @@ export function mergeStatements(
       ).bind(s.originalTransactionId, s.expectedVersion));
     }
     const affirmative = s.affirmative && (s.status === 1 || s.status === 4) ? 1 : 0;
+    const marker = crypto.randomUUID();
     const purchase = (id: string) => `(SELECT purchase_date FROM sub_transactions WHERE transaction_id = ${id})`;
     const newerTx = `(excluded.last_transaction_id = sub_status.last_transaction_id
       OR COALESCE(${purchase("excluded.last_transaction_id")}, 0) >= COALESCE(${purchase("sub_status.last_transaction_id")}, 0))`;
     out.push(db.prepare(
       `INSERT INTO sub_status (original_transaction_id, status, status_signed_at, last_transaction_id,
-         confirmed_inactive_at, version, status_order_key, status_source, status_expires_date, status_grace_expires_date)
-       SELECT ?1, ?2, ?3, ?4, CASE WHEN ?2 IN ${INACTIVE} THEN ${NOW_MS} END, 1, ?3, ?5, ?8, ?9
+         confirmed_inactive_at, version, status_order_key, status_source, status_expires_date, status_grace_expires_date,
+         status_mutation)
+       SELECT ?1, ?2, ?3, ?4, CASE WHEN ?2 IN ${INACTIVE} THEN ${NOW_MS} END, 1, ?3, ?5, ?8, ?9, ?10
         WHERE ${where}
        ON CONFLICT (original_transaction_id) DO UPDATE SET
          status = excluded.status, status_signed_at = excluded.status_signed_at,
@@ -240,6 +249,9 @@ export function mergeStatements(
          status_expires_date = CASE WHEN ${newerTx} THEN excluded.status_expires_date ELSE sub_status.status_expires_date END,
          -- H1: billing grace is pinned with the accepted status, like the expiry.
          status_grace_expires_date = excluded.status_grace_expires_date,
+         -- H3: a marker unique to this statement, so the batch can tell that
+         -- this very update (not an equal earlier one) was applied.
+         status_mutation = excluded.status_mutation,
          status_order_key = excluded.status_order_key, status_source = excluded.status_source,
          version = sub_status.version + 1,
          confirmed_inactive_at = CASE
@@ -253,17 +265,17 @@ export function mergeStatements(
     ).bind(
       s.originalTransactionId, s.status, s.orderKey, s.lastTransactionId,
       s.source === "notification" ? "notification" : "lookup", affirmative,
-      versionCheck ? s.expectedVersion : null, s.lastExpiresDate ?? null, s.graceExpiresDate ?? null,
+      versionCheck ? s.expectedVersion : null, s.lastExpiresDate ?? null, s.graceExpiresDate ?? null, marker,
     ));
     if (journaled && s.source === "lookup") {
       // H3: record on this operation's receipt whether the status was
       // accepted, in the same batch as the decision.
       out.push(db.prepare(
         `UPDATE security_ops SET detail_json = json_set(COALESCE(detail_json, '{}'), '$.a${index}',
-           CASE WHEN EXISTS (SELECT 1 FROM sub_status WHERE original_transaction_id = ?2 AND status_order_key = ?3
-                              AND status = ?4 AND status_source = 'lookup') THEN 1 ELSE 0 END)
+           CASE WHEN EXISTS (SELECT 1 FROM sub_status WHERE original_transaction_id = ?2 AND status_mutation = ?3)
+                THEN 1 ELSE 0 END)
           WHERE op_id = ?1 AND ${where}`,
-      ).bind(journaled.opId, s.originalTransactionId, s.orderKey, s.status));
+      ).bind(journaled.opId, s.originalTransactionId, marker));
     }
     if (affirmative) {
       // An authoritative affirmative status signed after a revocation of the

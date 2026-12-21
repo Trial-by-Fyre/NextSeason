@@ -12,6 +12,31 @@ export type MergeOutcome =
   | { ok: true; results: D1Result[]; journaled: number }
   | { ok: false; reason: GuardFailure | JournalRefusal };
 
+/**
+ * Q2: a fact carrying Apple's account binding is journaled (as `apple_fact`,
+ * so recovery keeps it) when the binding is new for this subscription, or
+ * when some existing or pending link belongs to another account, so the
+ * binding ends that link's access. Otherwise the binding is already stored
+ * and changes nothing, and the fact merges in a plain batch.
+ */
+async function establishesBinding(db: D1Database, part: FactSet, otid: string): Promise<boolean> {
+  const binding = part.transactions.find((t) => t.appTransactionId)?.appTransactionId
+    ?? part.renewals.find((r) => r.appTransactionId)?.appTransactionId;
+  if (!binding) return false;
+  const row = await db.prepare(
+    `SELECT (EXISTS (SELECT 1 FROM sub_transactions WHERE original_transaction_id = ?1 AND app_transaction_id IS NOT NULL)
+          OR EXISTS (SELECT 1 FROM sub_renewal WHERE original_transaction_id = ?1 AND app_transaction_id IS NOT NULL)) AS stored,
+            EXISTS (SELECT 1 FROM entitlement_links l JOIN installations i ON i.id = l.installation_id
+                     WHERE l.entitlement_kind = 'subscription' AND l.entitlement_id = ?1
+                       AND COALESCE(l.app_transaction_id, i.app_transaction_id) <> ?2
+                    UNION ALL
+                    SELECT 1 FROM pending_links p JOIN installations i ON i.id = p.installation_id
+                     WHERE p.entitlement_kind = 'subscription' AND p.entitlement_id = ?1
+                       AND COALESCE(p.app_transaction_id, i.app_transaction_id) <> ?2) AS conflicting`,
+  ).bind(otid, binding).first<{ stored: number; conflicting: number }>();
+  return row?.stored !== 1 || row?.conflicting === 1;
+}
+
 export async function mergeFactsBatch(
   deps: { db: D1Database; journal: D1Database; backend: string },
   ctx: WriteContext,
@@ -32,7 +57,7 @@ export async function mergeFactsBatch(
   const plain: FactSet = { transactions: [], renewals: [], statuses: [] };
   for (const otid of subjectsOf(facts)) {
     const part = factsFor(facts, otid);
-    if (endsOrRestoresAccess(part)) {
+    if (endsOrRestoresAccess(part) || await establishesBinding(db, part, otid)) {
       journaled.push({ otid, facts: part });
     } else {
       plain.transactions.push(...part.transactions);

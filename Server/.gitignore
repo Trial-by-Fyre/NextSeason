@@ -1,3 +1,6 @@
 node_modules/
 .wrangler/
 .dev.vars*
+validation/results.json
+validation/drill-p2-results.json
+validation/wrangler.*.jsonc

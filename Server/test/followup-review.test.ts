@@ -237,3 +237,50 @@ describe("Q2: account binding, follow-up", () => {
     expect(await count(`SELECT COUNT(*) FROM link_displacements`)).toBe(0);
   });
 });
+
+describe("Final points: H3 marker and Q2 binding through recovery", () => {
+  it("H3: an equal-ordering-key lookup that changes nothing is recorded as not accepted", async () => {
+    const { c, d } = await subscriber();
+    const key = Date.now() + 1000;
+    c.services.apple.setActive("S1", { expiresDate: Date.now() - H }, 2, { signedDate: key });
+    await lookupNow(c, d);
+    expect((await lastLookupRow())?.detail_json).toBe(`{"a0":1}`);
+    // The same status, ordering key and source again: the row already matches,
+    // but this update isn't applied (the ordering key isn't newer).
+    await lookupNow(c, d);
+    expect((await lastLookupRow())?.detail_json).toBe(`{"a0":0}`);
+  });
+
+  it("Q2: a restore that lost the binding doesn't give a conflicting link Plus back while Apple is down", async () => {
+    const c = new Client();
+    const d = await c.register();
+    c.services.apple.setActive("S1");
+    expect((await evidence(c, d, "B", [tx({ originalTransactionId: "S1", appTransactionId: null })])).body.effectivePlan).toBe("plus");
+    const snap = await takeSnapshot(db());
+    // With Apple down, another device submits the subscription's transaction,
+    // which Apple signed with account A: a plain transaction fact (no status),
+    // which is journaled only because it establishes the binding.
+    c.services.apple.failure = "unavailable";
+    const e = await c.register();
+    await evidence(c, e, "A", [tx({ originalTransactionId: "S1", appTransactionId: "A" })]);
+    expect((await current(c, d)).effectivePlan).toBe("free");
+
+    await restoreTo(snap);
+    expect(await count(`SELECT COUNT(*) FROM sub_transactions WHERE app_transaction_id = 'A'`)).toBe(1);
+    expect((await current(c, d)).effectivePlan).toBe("free");
+  });
+
+  it("Q2: an older signed renewal's binding is kept when a newer renewal without one is stored", async () => {
+    const c = new Client();
+    const d = await c.register();
+    const now = Date.now();
+    c.services.apple.setActive("S1", {}, 1, { signedDate: now + 10_000 }); // newer renewal, no binding
+    await evidence(c, d, "A", [tx({ originalTransactionId: "S1", appTransactionId: null })]);
+    await notify(c, "DID_CHANGE_RENEWAL_PREF", 1, tx({ originalTransactionId: "S1", appTransactionId: null }), {
+      signedDate: now, renewal: renewal({ originalTransactionId: "S1", appTransactionId: "A", signedDate: now }),
+    });
+    expect(await db().prepare(`SELECT app_transaction_id FROM sub_renewal`).first("app_transaction_id")).toBe("A");
+    const e = await c.register();
+    expect((await evidence(c, e, "B", [tx({ originalTransactionId: "S1", appTransactionId: null })])).status).toBe(400);
+  });
+});

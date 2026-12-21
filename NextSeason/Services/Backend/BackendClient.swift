@@ -531,10 +531,15 @@ actor BackendClient {
         var kind = requestedKind
         // The server refuses provisional access there, which would stop all traffic.
         if kind == .provisional, backend == .dev { return }
+        let epoch = state.registrationEpoch
         for _ in 0...Self.maxEnrollmentRestarts {
             // Checked here too, so a waiting period also prevents key generation.
             if let notBefore = state.retryNotBefore[.enrollment], now < notBefore { return }
-            switch await attemptEnrollment(kind) {
+            let step = await attemptEnrollment(kind)
+            // Deletion or a reset while this attempt was outstanding: whatever happened
+            // to it, nothing more may follow from it.
+            guard epoch == state.registrationEpoch else { return }
+            switch step {
             case .finished:
                 return
             case .waiting:
@@ -570,8 +575,8 @@ actor BackendClient {
     }
 
     private func attemptEnrollment(_ kind: PendingEnrollment.Kind) async -> EnrollmentStep {
+        let epoch = state.registrationEpoch
         do {
-            let epoch = state.registrationEpoch
             var pending = try pendingEnrollment()
             // A request that may have reached the server is always settled first, even
             // if App Attest support now reads differently.
@@ -597,6 +602,9 @@ actor BackendClient {
             guard epoch == state.registrationEpoch else { return .finished }
             return try await submit(started)
         } catch let error as AppAttestError {
+            // Failures are checked like successes: a late one after deletion or reset
+            // must not change state, touch the Keychain, or lead to another request.
+            guard epoch == state.registrationEpoch else { return .finished }
             state.attestFailure = error.reason
             persist()
             switch error {
@@ -607,10 +615,15 @@ actor BackendClient {
                 try? secrets.remove(.pendingEnrollment)
                 return .attestationUnsupported
             case .invalidInput, .other:
+                // An unusable key ends any run of outages, so repeated failures of this
+                // kind can never add up to provisional access.
+                state.enrollmentRetries = 0
                 do { try discardAttempt(includingKey: true) } catch { return .waiting }
                 return .restart
             }
         } catch {
+            // Includes cancellation, which keeps the key and the attempt for later.
+            guard epoch == state.registrationEpoch else { return .finished }
             return .waiting
         }
     }
@@ -744,7 +757,9 @@ actor BackendClient {
             try discardAttempt(includingKey: true)
             return .restart
         case .rejected:
-            // Includes `attestation_invalid`. Trying again at once would only repeat it.
+            // Includes `attestation_invalid`. Trying again at once would only repeat it,
+            // and it ends any run of outages, so it never counts toward the fallback.
+            state.enrollmentRetries = 0
             try discardAttempt(includingKey: true)
             delayEnrollment()
             return .waiting

@@ -60,12 +60,18 @@ nonisolated struct DeviceAppAttestor: AppAttesting {
         }
     }
 
-    static func map(_ error: any Error) -> AppAttestError {
-        switch (error as? DCError)?.code {
-        case .serverUnavailable: .serverUnavailable
-        case .featureUnsupported: .unsupported
-        case .invalidInput: .invalidInput
-        default: .other
-        }
+    /// Cancellation passes through unchanged: it is not a key problem, so the key and
+    /// client data stay usable. `invalidKey` and unknown failures become `other`, which
+    /// discards the key and never leads to provisional access.
+    static func map(_ error: any Error) -> any Error {
+        if error is CancellationError { return error }
+        let mapped: AppAttestError =
+            switch (error as? DCError)?.code {
+            case .serverUnavailable: .serverUnavailable
+            case .featureUnsupported: .unsupported
+            case .invalidInput: .invalidInput
+            default: .other
+            }
+        return mapped
     }
 }

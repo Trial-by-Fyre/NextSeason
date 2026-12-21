@@ -72,10 +72,19 @@ final class FakeStateStore: BackendStateStoring {
 }
 
 final class FakeAttestor: AppAttesting {
+    /// The two App Attest calls, each of which can be held until `release`.
+    enum Call: Sendable {
+        case generateKey
+        case attestKey
+    }
+
     private struct State {
         var keys = 0
         var attestations: [(keyID: String, hash: Data)] = []
         var errors: [AppAttestError] = []
+        var armed: Set<Call> = []
+        var held: [Call: CheckedContinuation<(any Error)?, Never>] = [:]
+        var heldWaiters: [Call: CheckedContinuation<Void, Never>] = [:]
     }
 
     private let state = Mutex(State())
@@ -96,15 +105,50 @@ final class FakeAttestor: AppAttesting {
         state.withLock { $0.errors.append(error) }
     }
 
+    /// The next `call` waits, as Apple's service can, until `release`.
+    func hold(_ call: Call) {
+        state.withLock { _ = $0.armed.insert(call) }
+    }
+
+    func waitUntilHeld(_ call: Call) async {
+        await withCheckedContinuation { continuation in
+            state.withLock {
+                if $0.held[call] != nil {
+                    continuation.resume()
+                } else {
+                    $0.heldWaiters[call] = continuation
+                }
+            }
+        }
+    }
+
+    /// Lets the held call finish, with `error` or normally.
+    func release(_ call: Call, throwing error: (any Error)? = nil) {
+        state.withLock { $0.held.removeValue(forKey: call) }?.resume(returning: error)
+    }
+
+    private func pause(_ call: Call) async throws {
+        guard state.withLock({ $0.armed.remove(call) }) != nil else { return }
+        let error = await withCheckedContinuation { continuation in
+            state.withLock {
+                $0.held[call] = continuation
+                $0.heldWaiters.removeValue(forKey: call)?.resume()
+            }
+        }
+        if let error { throw error }
+    }
+
     func generateKey() async throws -> String {
-        state.withLock {
+        try await pause(.generateKey)
+        return state.withLock {
             $0.keys += 1
             return "key-\($0.keys)"
         }
     }
 
     func attestKey(_ keyID: String, clientDataHash: Data) async throws -> Data {
-        try state.withLock {
+        try await pause(.attestKey)
+        return try state.withLock {
             $0.attestations.append((keyID, clientDataHash))
             if !$0.errors.isEmpty { throw $0.errors.removeFirst() }
             return Data("attestation/\(keyID)+?".utf8)

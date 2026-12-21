@@ -11,16 +11,17 @@ import SwiftUI
 @main
 enum NextSeasonMain {
     static func main() {
-        if BackendFeatureFlag.isEnabled {
-            NextSeasonBackendApp.main()
-        } else {
-            NextSeasonApp.main()
-        }
+        appType(isBackendEnabled: BackendFeatureFlag.isEnabled).main()
+    }
+
+    /// With the switch off, exactly the original app, which has no app delegate.
+    static func appType(isBackendEnabled: Bool) -> any App.Type {
+        isBackendEnabled ? NextSeasonBackendApp.self : NextSeasonApp.self
     }
 }
 
 /// The same app plus the delegate that receives the APNs token.
-private struct NextSeasonBackendApp: App {
+struct NextSeasonBackendApp: App {
     @UIApplicationDelegateAdaptor(PushTokenAppDelegate.self) private var pushTokenDelegate
     private var app = NextSeasonApp()
 

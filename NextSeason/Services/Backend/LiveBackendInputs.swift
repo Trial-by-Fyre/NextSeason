@@ -21,7 +21,7 @@ nonisolated extension BackendInputs {
             hasComplimentaryGrant: { @MainActor in
                 KeychainComplimentaryPlusPersistence().hasEntitlement()
             },
-            deviceCountry: { Locale.current.region?.identifier }
+            deviceCountry: { countryCode(Locale.current.region?.identifier) }
         )
     }
 

@@ -228,6 +228,7 @@ final class BackendHarness: Sendable {
     let evidence = Mutex<BackendEvidence?>(
         BackendEvidence(appTransactionJWS: "app", transactions: [], isComplete: true))
     let hasGrant = Mutex(false)
+    let deviceCountry = Mutex<String?>("US")
     let clock = Mutex(start)
 
     init(
@@ -252,7 +253,7 @@ final class BackendHarness: Sendable {
                     },
                     evidence: { [self] in evidence.withLock { $0 } },
                     hasComplimentaryGrant: { [self] in hasGrant.withLock { $0 } },
-                    deviceCountry: { "US" }),
+                    deviceCountry: { [self] in deviceCountry.withLock { $0 } }),
                 now: { [self] in clock.withLock { $0 } }))
     }
 

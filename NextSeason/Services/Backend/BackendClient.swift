@@ -69,8 +69,9 @@ actor BackendClient {
     private var push: BackendPushRegistration?
     /// Token state from the last status read; `nil` once acted on.
     private var serverToken: APNSTokenStatusData?
-    /// Content the server refused. Not resent until it changes or the app relaunches.
-    private var rejectedWatchlistDigest: String?
+    /// Digests of content the server refused. Not resent until it changes or the app
+    /// relaunches.
+    private var rejectedWatchlistDigests: Set<String> = []
 
     init(_ dependencies: Dependencies) {
         self.dependencies = dependencies
@@ -115,8 +116,9 @@ actor BackendClient {
     }
 
     func setCountry(_ country: String) async {
-        guard loadIfNeeded() else { return }
+        guard loadIfNeeded(), let country = BackendInputs.countryCode(country) else { return }
         state.watchlist.country = country
+        state.watchlist.refusedCountry = nil
         persist()
         await synchronize()
     }
@@ -359,7 +361,7 @@ actor BackendClient {
     private func forgetSession() {
         lastStatus = nil
         serverToken = nil
-        rejectedWatchlistDigest = nil
+        rejectedWatchlistDigests = []
         planNeedsComparison = false
         needsStatus = true
         needsEntitlementCheck = true
@@ -481,6 +483,10 @@ actor BackendClient {
             if !isAuthenticated, state.provisionalFallback == nil, path != Self.provisionalPath {
                 recordEnrollmentRetry(.throttled)
             }
+            return .deferred
+        case (409, "subject_busy"):
+            // Another request for the same customer is being processed; nothing is wrong
+            // with this one.
             return .deferred
         case (500..., _):
             return .unavailable
@@ -1069,27 +1075,29 @@ actor BackendClient {
     // MARK: - Watchlist
 
     private func syncWatchlist() async -> StepResult {
+        // Set after a 400, to find out whether the country was what the server refused.
+        var digestRefusedWithCountry: String?
         for _ in 0..<Self.maxRevisionConflicts {
             let epoch = state.registrationEpoch
             // Unreadable is not empty: send nothing and keep the server's last snapshot.
             guard let shows = try? await dependencies.inputs.watchlist() else { return .proceed }
             guard epoch == state.registrationEpoch else { return .halt }
-            guard let country = chooseCountry() else { return .proceed }
+            let chosenCountry = chooseCountry()
+            let country = digestRefusedWithCountry == nil ? chosenCountry : nil
 
             let rows = Self.rows(for: shows)
             guard let digest = Self.digest(country: country, rows: rows) else { return .proceed }
+            guard !rejectedWatchlistDigests.contains(digest) else { return .proceed }
             if digest != state.watchlist.digest {
                 state.watchlist.digest = digest
                 state.watchlist.revision += 1
                 persist()
             }
             let revision = state.watchlist.revision
-            guard state.watchlist.acknowledgedRevision != revision,
-                rejectedWatchlistDigest != digest
-            else { return .proceed }
+            guard state.watchlist.acknowledgedRevision != revision else { return .proceed }
             guard rows.count <= Self.watchlistLimit else {
                 // Never truncate: the user's list stays whole locally and unsent.
-                rejectedWatchlistDigest = digest
+                rejectedWatchlistDigests.insert(digest)
                 AppDiagnosticsLogger.breadcrumb("backend_watchlist_too_large")
                 return .proceed
             }
@@ -1101,14 +1109,24 @@ actor BackendClient {
             switch outcome {
             case .success:
                 state.watchlist.acknowledgedRevision = revision
+                if digestRefusedWithCountry != nil {
+                    state.watchlist.refusedCountry = chosenCountry
+                    state.watchlist.country = nil
+                }
                 persist()
                 return .proceed
             case .rejected(409, let error) where error?.error == "stale_revision":
                 state.watchlist.revision = (error?.currentRevision ?? revision) + 1
                 state.watchlist.acknowledgedRevision = nil
                 persist()
+            case .rejected(400, _) where country != nil:
+                digestRefusedWithCountry = digest
             case .rejected:
-                rejectedWatchlistDigest = digest
+                // Refused even without a country, so the content itself is the problem.
+                rejectedWatchlistDigests.insert(digest)
+                if let digestRefusedWithCountry {
+                    rejectedWatchlistDigests.insert(digestRefusedWithCountry)
+                }
                 return .proceed
             case .deferred: return .proceed
             case .unavailable, .ended: return .halt
@@ -1117,9 +1135,12 @@ actor BackendClient {
         return .proceed
     }
 
+    /// `nil` when the country is unknown; the Watchlist is synchronized without it.
     private func chooseCountry() -> String? {
-        if let country = state.watchlist.country { return country }
-        guard let country = dependencies.inputs.deviceCountry() else { return nil }
+        if let country = BackendInputs.countryCode(state.watchlist.country) { return country }
+        guard let country = BackendInputs.countryCode(dependencies.inputs.deviceCountry()),
+            country != state.watchlist.refusedCountry
+        else { return nil }
         state.watchlist.country = country
         persist()
         return country
@@ -1140,7 +1161,7 @@ actor BackendClient {
             }
     }
 
-    private static func digest(country: String, rows: [WatchlistSnapshotShowData]) -> String? {
+    private static func digest(country: String?, rows: [WatchlistSnapshotShowData]) -> String? {
         encode(WatchlistSnapshotData(revision: 0, country: country, shows: rows))
             .map { Data(SHA256.hash(data: $0)).lowercaseHex }
     }

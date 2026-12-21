@@ -44,6 +44,8 @@ nonisolated struct BackendState: Codable, Equatable, Sendable {
         var acknowledgedRevision: Int?
         /// Chosen once and then kept, so travel never changes it silently.
         var country: String?
+        /// A country the server refused; snapshots go without one until it changes.
+        var refusedCountry: String?
     }
 
     struct EvidenceSync: Codable, Equatable, Sendable {
@@ -104,6 +106,7 @@ nonisolated struct BackendState: Codable, Equatable, Sendable {
         isRotationRequested = false
         isRotationAccepted = false
         watchlist.acknowledgedRevision = nil
+        watchlist.refusedCountry = nil
         evidence.acknowledgedRevision = nil
         evidence.lastSentAt = nil
         if claim.status == .pending {

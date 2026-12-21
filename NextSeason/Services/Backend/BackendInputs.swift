@@ -63,6 +63,15 @@ nonisolated struct BackendInputs: Sendable {
     var hasComplimentaryGrant: @Sendable () async -> Bool
     /// Initial suggestion when no country has been chosen.
     var deviceCountry: @Sendable () -> String?
+
+    /// The server accepts only two-letter ISO 3166-1 codes. A device region can also be
+    /// a UN M.49 area such as "419" (Latin America), which names no country.
+    static func countryCode(_ region: String?) -> String? {
+        guard let region, region.utf8.count == 2,
+            region.utf8.allSatisfy({ (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) })
+        else { return nil }
+        return region
+    }
 }
 
 /// Reference code for a complimentary claim: 8 characters of Crockford base32.

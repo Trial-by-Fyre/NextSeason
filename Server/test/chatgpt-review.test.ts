@@ -223,6 +223,28 @@ describe("M1, P2-37 (strengthened): refunding an earlier period keeps current ac
   });
 });
 
+describe("Refund reversal (Sandbox can't produce one): REFUND_REVERSED restores access", () => {
+  it("a reversal signed after the refund brings Plus back; an older one doesn't", async () => {
+    const c = new Client();
+    const d = await c.register();
+    const sub = { originalTransactionId: "S1", transactionId: "S1-1", purchaseDate: Date.now() - DAY, expiresDate: Date.now() + 20 * DAY };
+    c.services.apple.setActive("S1", sub);
+    await evidence(c, d, "A", [tx({ ...sub, appTransactionId: "A" })]);
+    expect((await current(c, d)).planReason).toBe("verified");
+
+    const refunded = Date.now() + 1000;
+    expect((await notify(c, "REFUND", 1, tx({ ...sub, revocationDate: Date.now() - 50 }), refunded)).status).toBe(200);
+    expect((await current(c, d)).effectivePlan).toBe("free");
+
+    // A reversal signed BEFORE the refund (out of order) is not enough.
+    expect((await notify(c, "REFUND_REVERSED", 1, tx(sub), refunded - 500)).status).toBe(200);
+    expect((await current(c, d)).effectivePlan).toBe("free");
+
+    expect((await notify(c, "REFUND_REVERSED", 1, tx(sub), refunded + 1000)).status).toBe(200);
+    expect((await current(c, d)).planReason).toBe("verified");
+  });
+});
+
 describe("Q1: readiness promises no longer than what is known", () => {
   it("is the earliest of 72 hours, the plan's validity and the provisional expiry", () => {
     const now = 1_000_000;

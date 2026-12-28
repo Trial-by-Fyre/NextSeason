@@ -26,6 +26,8 @@ export interface Flags {
   verificationsHourly: number;
   newShowDaily: number;
   authenticatedHourly: number;
+  /** Accept App Attest attestations without the iOS 27 extensions (#25, Dec 22). */
+  legacyAttestationEnabled: boolean;
 }
 
 let cache: { flags: Flags; at: number } | undefined;
@@ -61,6 +63,7 @@ export async function getFlags(db: D1Database, nowMs = Date.now()): Promise<Flag
     verificationsHourly: num("verifications_hourly", 3000),
     newShowDaily: num("new_show_daily", 5000),
     authenticatedHourly: num("authenticated_hourly", 20000),
+    legacyAttestationEnabled: bool("legacy_attestation_enabled"),
   };
   cache = { flags, at: nowMs };
   return flags;

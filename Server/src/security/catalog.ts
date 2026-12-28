@@ -84,9 +84,12 @@ export const CONFIG_KEYS = new Set([
   "registration_enabled", "provisional_enabled", "push_enabled", "push_rollout_percent",
   "motn_enabled", "tvmaze_enabled", "dispatch_enabled", "min_bundle_version", "motn_cycle_anchor_day",
   "provisional_cap", "apple_status_hourly", "apple_history_hourly", "verifications_hourly",
-  "new_show_daily", "authenticated_hourly",
+  "new_show_daily", "authenticated_hourly", "legacy_attestation_enabled",
 ]);
-const SWITCHES = new Set(["registration_enabled", "provisional_enabled", "push_enabled", "motn_enabled", "tvmaze_enabled", "dispatch_enabled"]);
+const SWITCHES = new Set(["registration_enabled", "provisional_enabled", "push_enabled", "motn_enabled", "tvmaze_enabled", "dispatch_enabled",
+  // Controls new registrations and upgrades only; existing legacy installations
+  // keep their credentials and are suspended through owner requests if needed.
+  "legacy_attestation_enabled"]);
 const CAPS = new Set(["push_rollout_percent", "provisional_cap", "apple_status_hourly", "apple_history_hourly",
   "verifications_hourly", "new_show_daily", "authenticated_hourly"]);
 

@@ -4,3 +4,4 @@ node_modules/
 validation/results.json
 validation/drill-p2-results.json
 validation/wrangler.*.jsonc
+validation/.device-session.json

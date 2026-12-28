@@ -7,7 +7,7 @@ import { parseJson } from "../http/body";
 import type { RequestContext } from "../http/context";
 import { ApiError, badRequest, guardError, json, unavailable } from "../http/errors";
 import { guardedBatch } from "../db/guarded";
-import { AttestationInvalid, classify, versionBelow } from "./attest";
+import { AttestationInvalid, classify, reportedBundleVersion, versionBelow } from "./attest";
 import { parseClientData } from "./client-data";
 import { reserveVerifications } from "./verifications";
 
@@ -79,12 +79,16 @@ export async function handleRegister(rc: RequestContext): Promise<Response> {
     await consumeChallenge(rc, clientData.challengeId);
     throw new ApiError(400, "attestation_invalid");
   }
+  if (verified.legacy && !rc.flags.legacyAttestationEnabled) {
+    await consumeChallenge(rc, clientData.challengeId);
+    throw new ApiError(400, "attestation_invalid");
+  }
   const cls = classify(rc.env.BACKEND, verified.validationCategory);
   if (!cls || verified.keyId !== keyId) {
     await consumeChallenge(rc, clientData.challengeId);
     throw new ApiError(403, "environment_mismatch");
   }
-  if (versionBelow(verified.bundleVersion, rc.flags.minBundleVersion)) {
+  if (versionBelow(effectiveBundleVersion(rc, verified), rc.flags.minBundleVersion)) {
     await consumeChallenge(rc, clientData.challengeId);
     throw new ApiError(426, "app_version_unsupported");
   }
@@ -102,7 +106,7 @@ export async function handleRegister(rc: RequestContext): Promise<Response> {
         `INSERT INTO installations (id, status, class, attestation_state, environment, challenge_id, key_id,
            public_key, receipt, validation_category, bundle_version, credential_verifier, credential_generation,
            created_at, last_contact_at, projection_token, projection_due_at)
-         SELECT ?1, 'active', ?2, 'verified', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ${NOW_MS}, ${NOW_MS},
+         SELECT ?1, 'active', ?2, '${verified.legacy ? "verified_legacy" : "verified"}', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ${NOW_MS}, ${NOW_MS},
                 lower(hex(randomblob(16))), ${NOW_MS}
           WHERE EXISTS (SELECT 1 FROM challenges WHERE id = ?4 AND consumed_by = ?11) AND ${g.where}`,
       ).bind(
@@ -132,4 +136,10 @@ async function consumeChallenge(rc: RequestContext, challengeId: string): Promis
       `UPDATE challenges SET consumed_at = ${NOW_MS}, consumed_by = ?2 WHERE id = ?1 AND consumed_at IS NULL AND ${g.where}`,
     ).bind(challengeId, g.id),
   ]);
+}
+
+/** The attested bundle version, or for a legacy attestation the client-reported
+ *  build number (unauthenticated; see reportedBundleVersion). */
+export function effectiveBundleVersion(rc: RequestContext, verified: { legacy: boolean; bundleVersion: string | null }): string | null {
+  return verified.legacy ? reportedBundleVersion(rc.request.headers.get("user-agent")) : verified.bundleVersion;
 }

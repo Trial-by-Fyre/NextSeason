@@ -7,10 +7,9 @@ import {
   APPLE_ROOT_CA_G3_B64, createStoreKitVerifier, EvidenceInvalid, storeKitVerifierFor, trustedRootsFor,
 } from "../src/entitlements/storekit";
 import type { Env } from "../src/env";
-import { createAttestationVerifier, policyFor, testOnlyPolicy } from "../src/identity/attest";
+import { createAttestationVerifier, policyFor } from "../src/identity/attest";
 import { sanitize } from "../src/log";
 import { apiEnv, PLUS_MONTHLY } from "./api";
-import { ATTESTATION_2024 } from "./fixtures/app-attest-2024";
 import { TEST_INTERMEDIATE_B64, TEST_LEAF_B64, TEST_LEAF_PKCS8_B64, TEST_ROOT_B64 } from "./fixtures/storekit-test-ca";
 
 const b64url = (bytes: Uint8Array | string) => {
@@ -75,38 +74,14 @@ describe("App Attest", () => {
       .rejects.toThrow();
   });
 
-  it("requires the authenticator extensions and the backend's categories", () => {
-    expect(policyFor({ BACKEND: "prod", TEAM_ID: "T" })).toMatchObject({ extensionsRequired: true, categories: [4], allowDevelopment: false });
+  it("allow-lists the backend's categories (applied when the extensions are present)", () => {
+    expect(policyFor({ BACKEND: "prod", TEAM_ID: "T" })).toMatchObject({ categories: [4], allowDevelopment: false });
     expect(policyFor({ BACKEND: "beta", TEAM_ID: "T" })).toMatchObject({ categories: [2, 4], allowDevelopment: false });
     expect(policyFor({ BACKEND: "dev", TEAM_ID: "T" })).toMatchObject({ categories: [3], allowDevelopment: true });
   });
 
-  it("refuses the test-only policy for beta and prod", () => {
-    const app = { teamId: "V8H6LQ9448", bundleId: "io.uebelacker.AppAttestExample" };
-    expect(() => testOnlyPolicy("beta", app)).toThrow();
-    expect(() => testOnlyPolicy("prod", app)).toThrow();
-  });
-
-  const fixture = () => ({
-    attestation: der(ATTESTATION_2024.attestation),
-    clientData: der(ATTESTATION_2024.challenge),
-    keyId: ATTESTATION_2024.keyId,
-  });
-  const whenValid = Date.UTC(2024, 5, 1);
-
-  it("verifies the public fixture with the dev test-only policy, within its certificates' dates", async () => {
-    const v = createAttestationVerifier(testOnlyPolicy("dev", { teamId: "V8H6LQ9448", bundleId: "io.uebelacker.AppAttestExample" }));
-    const r = await v.verify(fixture(), whenValid);
-    expect(r).toMatchObject({ keyId: ATTESTATION_2024.keyId, environment: "development" });
-    await expect(v.verify(fixture(), Date.UTC(2026, 0, 1))).rejects.toThrow(); // expired leaf
-  });
-
-  it("refuses the fixture under the real policy (no extensions) and for another app", async () => {
-    const real = createAttestationVerifier({ ...policyFor({ BACKEND: "dev", TEAM_ID: "V8H6LQ9448", BUNDLE_ID: "io.uebelacker.AppAttestExample" })! });
-    await expect(real.verify(fixture(), whenValid)).rejects.toThrow();
-    const other = createAttestationVerifier(testOnlyPolicy("dev", { teamId: "V8H6LQ9448", bundleId: "com.TrialByFyre.NextSeason" }));
-    await expect(other.verify(fixture(), whenValid)).rejects.toThrow();
-  });
+  // The public fixture predates the iOS 27 extensions; test/legacy-attestation.test.ts
+  // covers it under the real policy (legacy mode) and the extension handling.
 });
 
 describe("log redaction (Phase 2 fixtures)", () => {

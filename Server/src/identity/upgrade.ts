@@ -10,7 +10,7 @@ import { ApiError, badRequest, json, unavailable } from "../http/errors";
 import { commit, installationGuard } from "../security/live";
 import { AttestationInvalid, classify, versionBelow } from "./attest";
 import { parseClientData } from "./client-data";
-import { readByKey } from "./register";
+import { effectiveBundleVersion, readByKey } from "./register";
 import { reserveVerifications } from "./verifications";
 
 export async function handleUpgrade(rc: RequestContext): Promise<Response> {
@@ -60,10 +60,11 @@ export async function handleUpgrade(rc: RequestContext): Promise<Response> {
     if (!(error instanceof AttestationInvalid)) throw error;
     throw new ApiError(400, "attestation_invalid");
   }
+  if (verified.legacy && !rc.flags.legacyAttestationEnabled) throw new ApiError(400, "attestation_invalid");
   const cls = classify(rc.env.BACKEND, verified.validationCategory);
   if (verified.keyId !== keyId) throw new ApiError(403, "environment_mismatch");
   if (!cls || cls === "sandbox_store_build" && rc.env.BACKEND !== "beta") throw new ApiError(403, "environment_mismatch");
-  if (versionBelow(verified.bundleVersion, rc.flags.minBundleVersion)) throw new ApiError(426, "app_version_unsupported");
+  if (versionBelow(effectiveBundleVersion(rc, verified), rc.flags.minBundleVersion)) throw new ApiError(426, "app_version_unsupported");
 
   try {
     const results = await commit(rc, (g) => [
@@ -72,7 +73,7 @@ export async function handleUpgrade(rc: RequestContext): Promise<Response> {
           WHERE id = ?1 AND installation_id = ?3 AND consumed_at IS NULL AND expires_at > ${NOW_MS} AND ${g.where}`,
       ).bind(clientData.challengeId, g.id, auth.installationId),
       rc.env.DB.prepare(
-        `UPDATE installations SET status = 'active', class = ?2, attestation_state = 'verified', key_id = ?3,
+        `UPDATE installations SET status = 'active', class = ?2, attestation_state = '${verified.legacy ? "verified_legacy" : "verified"}', key_id = ?3,
                 public_key = ?4, receipt = ?5, validation_category = ?6, bundle_version = ?7,
                 provisional_expires_at = NULL, projection_token = lower(hex(randomblob(16))), projection_due_at = ${NOW_MS}
           WHERE id = ?1 AND status = 'provisional'

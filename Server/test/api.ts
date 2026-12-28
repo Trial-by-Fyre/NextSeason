@@ -122,12 +122,15 @@ export class FakeStoreKit implements StoreKitVerifier {
 export class FakeAttestation implements AttestationVerifier {
   category = 3;
   bundleVersion: string | null = "100";
+  /** A device before iOS 27: no extensions, so no category or bundle version. */
+  legacy = false;
   invalid = false;
   async verify(input: { keyId: string }) {
     if (this.invalid) throw new AttestationInvalid("bad");
     return {
       keyId: input.keyId, publicKey: "pk", receipt: new Uint8Array([1]), environment: "development" as const,
-      validationCategory: this.category, bundleVersion: this.bundleVersion,
+      validationCategory: this.legacy ? null : this.category, bundleVersion: this.legacy ? null : this.bundleVersion,
+      legacy: this.legacy,
     };
   }
 }
@@ -149,12 +152,15 @@ export interface Device {
 
 export class Client {
   pending: Promise<unknown>[] = [];
+  /** Sent as User-Agent when set (the iOS client sends NextSeason/<short>.<build>). */
+  userAgent?: string;
   constructor(readonly services: Fakes = fakes(), readonly env: Env = apiEnv()) {}
 
   async call(method: string, path: string, options: { body?: unknown; device?: Device; bearer?: string; raw?: string } = {}) {
     const headers: Record<string, string> = { "content-type": "application/json", "cf-connecting-ip": "203.0.113.9" };
     const bearer = options.bearer ?? options.device?.bearer;
     if (bearer) headers.authorization = bearer;
+    if (this.userAgent) headers["user-agent"] = this.userAgent;
     const body = options.raw ?? (options.body === undefined ? undefined : JSON.stringify(options.body));
     const response = await handleRequest(
       new Request(`https://dev.example${path}`, { method, headers, body }), this.env, this.services,

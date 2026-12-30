@@ -6,6 +6,8 @@ const allowedFields = new Set([
   "stage", "key", "severity", "code", "count", "kind", "queue", "attempt",
   "backend", "ms", "outcome", "reason", "state", "provider", "job", "step",
   "installationHash", "status",
+  // Counts and window bounds for history recovery (numbers only).
+  "pages", "fetched", "applied", "recorded", "duplicate", "invalid", "windowStart", "windowEnd",
 ]);
 
 const secretPatterns: RegExp[] = [

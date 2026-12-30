@@ -6,7 +6,7 @@ import { getFlags, schemaCompatible } from "./config";
 import { openContext, type WriteContext } from "./db/guarded";
 import { getJournalFlags, purgeJournal, resolvePending } from "./journal";
 import { errorCode, log } from "./log";
-import { flushUsage, heartbeatFinish, heartbeatStart, raiseAlert, watchdog } from "./ops";
+import { flushUsage, heartbeatFinish, heartbeatStart, raiseAlert, reportLegacyAttestations, watchdog } from "./ops";
 import {
   consume, consumeDeadLetters, dispatch, outboxHealth, sweep,
   type DispatchMessage, type Handler,
@@ -128,6 +128,7 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
         await runLifecycle(env, ctx, flags);
         await cleanupUnknownShows(env.DB, ctx);
         await runHistoryRecovery(env, services, ctx, historyLimits(env, flags));
+        await reportLegacyAttestations(env.DB);
       });
       return;
   }

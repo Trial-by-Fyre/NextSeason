@@ -38,8 +38,8 @@ export interface StatusFact {
   originalTransactionId: string;
   status: number;
   lastTransactionId: string;
-  /** Notification: its signedDate. Lookup: the embedded signedRenewalInfo's
-   *  signedDate (§5.3 rule 3; Sandbox check P2-69). */
+  /** Notification: its signedDate. Lookup: the lookup's start time on the
+   *  database clock (R5, replacing signedRenewalInfo.signedDate; §5.3). */
   orderKey: number;
   source: "notification" | "lookup";
   /** Lookup only: sub_status.version read before calling Apple (F6). */

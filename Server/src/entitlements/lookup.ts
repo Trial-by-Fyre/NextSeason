@@ -120,7 +120,13 @@ export async function lookupStatus(deps: LookupDeps, otid: string, options: { fo
         ((tx.expiresDate ?? 0) > now || (item.status === 4 && (renewal.gracePeriodExpiresDate ?? 0) > now));
       facts.statuses.push({
         originalTransactionId: otid, status: item.status, lastTransactionId: tx.transactionId,
-        orderKey: renewal.signedDate, source: "lookup", expectedVersion: state.version ?? 0, affirmative,
+        // R5: ordered by the lookup's start time on the database clock, not
+        // Apple's signedDate. Sandbox (P2-69, Dec 30) showed signedDate
+        // tracking the response time, but that isn't documented, so the
+        // defensive rule applies before production. Applied only under the
+        // version check (F6), so it loses to any notification merged after
+        // the lookup started; a notification signed later still wins.
+        orderKey: state.now, source: "lookup", expectedVersion: state.version ?? 0, affirmative,
         lastExpiresDate: tx.expiresDate, graceExpiresDate: renewal.gracePeriodExpiresDate,
       });
     }

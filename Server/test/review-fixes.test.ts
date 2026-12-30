@@ -2,7 +2,7 @@
 // for the rows it found weakly covered (P2-16, P2-19, P2-45, P2-46, P2-54,
 // P2-58, P2-59, P2-66).
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getFlags } from "../src/config";
 import { openContext } from "../src/db/guarded";
 import { ApplePaginationRejected } from "../src/entitlements/apple-api";
@@ -210,6 +210,24 @@ describe("H1: notification history recovery", () => {
     expect(s.apple.historyCalls.map((c) => c.token)).toEqual([null, "p2", "p3"]);
     expect(await count(`SELECT COUNT(*) FROM sub_status WHERE original_transaction_id IN ('H1','H2','H3')`)).toBe(3);
     expect(await count(`SELECT COUNT(*) FROM checkpoints WHERE name = 'history_recovery'`)).toBe(0);
+  });
+
+  it("logs per-run counts: pages, fetched, applied, duplicates and invalid items (Dec 30 follow-up)", async () => {
+    const s = fakes();
+    const env = apiEnv();
+    const ctx = await openContext(db());
+    await runHistoryRecovery(env, s, ctx, limits);
+    const repeated = notification("C1");
+    s.apple.history = [{ signedPayloads: [repeated, repeated, notification("C2"), "not-a-jws"], hasMore: false, paginationToken: null }];
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((line: string) => { lines.push(line); });
+    try {
+      expect(await runHistoryRecovery(env, s, ctx, limits)).toBe("complete");
+    } finally {
+      spy.mockRestore();
+    }
+    const report = lines.map((l) => JSON.parse(l)).find((l) => l.event === "history_recovery");
+    expect(report).toMatchObject({ outcome: "complete", pages: 1, fetched: 4, applied: 2, duplicate: 1, invalid: 1 });
   });
 
   it("restarts the stored window when Apple rejects the pagination token (P2-59)", async () => {

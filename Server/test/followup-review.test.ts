@@ -239,14 +239,16 @@ describe("Q2: account binding, follow-up", () => {
 });
 
 describe("Final points: H3 marker and Q2 binding through recovery", () => {
-  it("H3: an equal-ordering-key lookup that changes nothing is recorded as not accepted", async () => {
+  it("H3: a lookup that the ordering rejects is recorded as not accepted", async () => {
     const { c, d } = await subscriber();
-    const key = Date.now() + 1000;
-    c.services.apple.setActive("S1", { expiresDate: Date.now() - H }, 2, { signedDate: key });
+    c.services.apple.setActive("S1", { expiresDate: Date.now() - H }, 2, { signedDate: Date.now() + 1000 });
     await lookupNow(c, d);
     expect((await lastLookupRow())?.detail_json).toBe(`{"a0":1}`);
-    // The same status, ordering key and source again: the row already matches,
-    // but this update isn't applied (the ordering key isn't newer).
+    // R5 orders a lookup by its start time, so a repeated lookup normally has a
+    // newer key. Here a notification signed later than this lookup's start
+    // holds the row; the lookup's same status isn't applied, and that's recorded.
+    const ahead = Date.now() + H;
+    expect((await notify(c, "EXPIRED", 2, tx({ originalTransactionId: "S1", expiresDate: Date.now() - H }), { signedDate: ahead })).status).toBe(200);
     await lookupNow(c, d);
     expect((await lastLookupRow())?.detail_json).toBe(`{"a0":0}`);
   });

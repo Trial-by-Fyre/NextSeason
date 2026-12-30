@@ -8,6 +8,7 @@
 import { decode, encode } from "cbor2";
 import { describe, expect, it } from "vitest";
 import { classify, createAttestationVerifier, extensionsPresent, policyFor, reportedBundleVersion } from "../src/identity/attest";
+import { reportLegacyAttestations } from "../src/ops";
 import { runOwnerRequests } from "../src/security/owner-requests";
 import { runReplayJob } from "../src/security/replay";
 import { apiEnv, Client } from "./api";
@@ -116,6 +117,19 @@ describe("registration", () => {
     c.services.attestation.legacy = false;
     const e = await c.register();
     expect(await state(e.installationId)).toMatchObject({ attestation_state: "verified", validation_category: 3 });
+  });
+
+  it("the daily report counts legacy installations by class and status (Dec 30 follow-up)", async () => {
+    const c = new Client();
+    c.services.attestation.legacy = true;
+    const a = await c.register();
+    await c.register();
+    c.services.attestation.legacy = false;
+    await c.register(); // extended: not counted
+    await db().prepare(`UPDATE installations SET status = 'suspended' WHERE id = ?`).bind(a.installationId).run();
+    expect(await reportLegacyAttestations(db())).toEqual({
+      legacy: { "development:active": 1, "development:suspended": 1 }, flaggedSandboxStoreLinks: 0,
+    });
   });
 
   it("the switch refuses new legacy registrations only; extended devices and existing credentials are unaffected", async () => {

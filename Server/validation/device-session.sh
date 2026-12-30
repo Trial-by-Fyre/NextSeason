@@ -15,7 +15,7 @@
 #                                              deliveries get 404 and are missed (history-recovery test)
 #   validation/device-session.sh notify-on     beta: restore the path in App Store Connect's URL
 #   validation/device-session.sh lookup-now    beta: mark every subscription for a Server API status lookup
-#                                              (the minute cron runs it); for P2-69's repeated lookups
+#                                              (the 5-minute status job runs it); space repeated lookups 5+ minutes apart
 #   validation/device-session.sh history-now   beta: open a history-recovery window for the last 6 hours
 #                                              (normally the daily run opens it); the 5-minute cron runs it
 #   validation/device-session.sh cleanup       delete every resource this script created
@@ -141,7 +141,7 @@ case "${1:-}" in
   lookup-now)
     read -r worker main journal q dlq <<<"$(names beta)"
     sql beta "$main" "UPDATE apple_lookups SET refresh_required = 1, fetched_at = 0" >/dev/null
-    log "beta: lookups due; run status after the next minute"
+    log "beta: lookups due; run status after the next 5-minute run"
     ;;
   history-now)
     read -r worker main journal q dlq <<<"$(names beta)"

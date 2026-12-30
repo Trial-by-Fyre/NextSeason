@@ -141,3 +141,29 @@ export async function flushUsage(
   ctx.usage.rowsRead = 0;
   ctx.usage.rowsWritten = 0;
 }
+
+/** Daily count of installations on the legacy (pre-iOS 27) App Attest path,
+ *  by class and status, plus flagged links held by beta's capped
+ *  sandbox_store_build class (Dec 30 validation follow-up). Read-only; logged
+ *  as `attestation_report`. Legacy installations can be suspended through the
+ *  usual owner requests; this report is how an operator finds them. */
+export async function reportLegacyAttestations(db: D1Database): Promise<{
+  legacy: Record<string, number>; flaggedSandboxStoreLinks: number;
+}> {
+  const rows = await db.prepare(
+    `SELECT COALESCE(class, 'none') AS class, status, COUNT(*) AS n FROM installations
+      WHERE attestation_state = 'verified_legacy' AND status IN ('active','provisional','suspended')
+      GROUP BY class, status`,
+  ).all<{ class: string; status: string; n: number }>();
+  const legacy: Record<string, number> = {};
+  for (const r of rows.results) legacy[`${r.class}:${r.status}`] = r.n;
+  const flagged = await db.prepare(
+    `SELECT COUNT(*) AS n FROM entitlement_links l JOIN installations i ON i.id = l.installation_id
+      WHERE l.flagged = 1 AND i.class = 'sandbox_store_build'`,
+  ).first<{ n: number }>();
+  const report = { legacy, flaggedSandboxStoreLinks: flagged?.n ?? 0 };
+  // One line per class and status, using allowlisted fields only.
+  for (const r of rows.results) log("attestation_report", { kind: `legacy:${r.class}`, status: r.status, count: r.n });
+  log("attestation_report", { kind: "flagged_sandbox_store_links", count: report.flaggedSandboxStoreLinks });
+  return report;
+}

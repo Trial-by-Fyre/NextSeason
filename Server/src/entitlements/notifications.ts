@@ -13,7 +13,7 @@ import { raiseAlert } from "../ops";
 import type { Services } from "../services";
 import { reserveVerificationUnits } from "../identity/verifications";
 import { readCheckpoint } from "../work";
-import { ApplePaginationRejected, AppleRateLimited } from "./apple-api";
+import { ApplePaginationRejected } from "./apple-api";
 import { emptyFacts, type FactSet } from "./facts";
 import { mergeFactsBatch } from "./merge";
 import { EvidenceInvalid, PLUS_PRODUCTS, VerificationUnavailable, type VerifiedNotification } from "./storekit";
@@ -159,12 +159,20 @@ export async function runHistoryRecovery(
     await save("history_recovery", window);
   }
   const deadline = Date.now() + (limits.ms ?? 120_000);
+  // Per-run counts for operators (Dec 30 validation): Sandbox history lagged
+  // delivery by a few minutes, and without counts a run that found nothing
+  // looked the same as one that dropped items.
+  const counts = { pages: 0, fetched: 0, applied: 0, recorded: 0, duplicate: 0, invalid: 0 };
+  const report = <T extends string>(outcome: T): T => {
+    log("history_recovery", { outcome, ...counts, windowStart: window!.startDate, windowEnd: window!.endDate });
+    return outcome;
+  };
   for (let page = 0; page < (limits.pages ?? 10) && Date.now() < deadline; page++) {
     const budget = await incrementMany(db, ctx, [{ name: "apple_history", windowMs: 3_600_000, limit: limits.historyHourly }]);
-    if (!budget.admitted) return "unavailable";
+    if (!budget.admitted) return report("unavailable");
     // Checked per page: up to 20 notifications × 3 JWS (F12).
     const reserved = await reserveVerificationUnits(db, ctx, limits.verificationsHourly, 60);
-    if (!reserved.ok) return "unavailable";
+    if (!reserved.ok) return report("unavailable");
     let result;
     try {
       result = await services.apple.getNotificationHistory({ startDate: window.startDate, endDate: window.endDate }, window.token);
@@ -174,27 +182,30 @@ export async function runHistoryRecovery(
         await save("history_recovery", window);
         continue;
       }
-      if (error instanceof AppleRateLimited) return "unavailable";
-      return "unavailable";
+      return report("unavailable");
     }
+    counts.pages++;
+    counts.fetched += result.signedPayloads.length;
     for (const signed of result.signedPayloads) {
       let n: VerifiedNotification;
       try {
         n = await services.storekit.notification(signed);
       } catch (error) {
-        if (error instanceof VerificationUnavailable) return "unavailable";
-        continue; // invalid item: skip, counted in logs
+        if (error instanceof VerificationUnavailable) return report("unavailable");
+        counts.invalid++;
+        continue; // invalid item: skip, counted in the run's log line
       }
       const r = await ingestNotification({ env, services, ctx, journalFence }, n);
-      if (r === "retry") return "unavailable";
+      if (r === "retry") return report("unavailable");
+      counts[r === "invalid" ? "invalid" : r]++;
     }
     if (!result.hasMore) {
       await save("history_main", { at: window.endDate });
       await mustCommit(db, ctx, (g) => [db.prepare(`DELETE FROM checkpoints WHERE name = 'history_recovery' AND ${g.where}`)]);
-      return "complete";
+      return report("complete");
     }
     window = { ...window, token: result.paginationToken, pages: window.pages + 1 };
     await save("history_recovery", window);
   }
-  return "progress";
+  return report("progress");
 }

@@ -29,7 +29,8 @@ struct BackendStartupTests {
         let delegate = try #require(UIApplication.shared.delegate)
         #expect(delegate.responds(to: Self.didRegister) == false)
         #expect(delegate.responds(to: Self.didFail) == false)
-        #expect(PushTokenAppDelegate.receiver == nil)
+        // `PushTokenAppDelegate.receiver` is not checked here: it is shared, and
+        // `BackendPushTokenTests` may be setting it in parallel. That suite covers it.
     }
 
     @Test("The switched-on delegate handles only the two token callbacks")

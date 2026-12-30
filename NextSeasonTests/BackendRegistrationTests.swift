@@ -40,18 +40,25 @@ struct BackendRegistrationTests {
         #expect(harness.stateStore.hasLaunchMarker == false)
     }
 
-    @Test("The flag defaults to off and is never on under UI tests")
+    @Test("The flag defaults to off and is never on under UI tests or the recovery fixture")
     func flagDefaults() {
         let on = [BackendFeatureFlag.key: true]
         #expect(
             BackendFeatureFlag.isEnabled(
-                infoDictionary: [:], launchOverride: false, isUITesting: false) == false)
+                infoDictionary: [:], launchOverride: false, isUITesting: false,
+                isRecoveryFixture: false) == false)
         #expect(
             BackendFeatureFlag.isEnabled(
-                infoDictionary: on, launchOverride: false, isUITesting: false))
+                infoDictionary: on, launchOverride: false, isUITesting: false,
+                isRecoveryFixture: false))
         #expect(
             BackendFeatureFlag.isEnabled(
-                infoDictionary: on, launchOverride: true, isUITesting: true) == false)
+                infoDictionary: on, launchOverride: true, isUITesting: true,
+                isRecoveryFixture: false) == false)
+        #expect(
+            BackendFeatureFlag.isEnabled(
+                infoDictionary: on, launchOverride: true, isUITesting: false,
+                isRecoveryFixture: true) == false)
     }
 
     @MainActor
@@ -682,6 +689,34 @@ struct BackendRegistrationTests {
 
         await client.registerAgain()
         #expect(await client.state.phase == .registered)
+    }
+
+    @Test("Moving to another backend does not undo deletion; registering again uses the new one")
+    func deletionSurvivesBackendSwitch() async {
+        let harness = BackendHarness()
+        let client = await harness.registeredClient()
+        await client.requestDeletion()
+        #expect(await client.state.phase == .serverDeleted)
+        await harness.server.clearRequests()
+        let keys = harness.attestor.keyCount
+
+        // For example an Xcode or TestFlight build replaced by the App Store build.
+        let switched = harness.client(backend: .prod)
+        await switched.activate()
+        await switched.networkDidRecover()
+        await switched.watchlistDidChange()
+        await switched.entitlementsDidChange()
+        #expect(await switched.state.phase == .serverDeleted)
+        #expect(harness.stateStore.load()?.phase == .serverDeleted)
+        #expect(await harness.server.requests.isEmpty)
+        #expect(harness.attestor.keyCount == keys)
+        #expect(harness.secrets.items.isEmpty)
+
+        await switched.registerAgain()
+        #expect(await switched.state.phase == .registered)
+        let requests = await harness.server.requests
+        #expect(requests.isEmpty == false)
+        #expect(requests.allSatisfy { $0.backend == .prod })
     }
 
     @Test("Deletion refused with 401 ends, and is recorded as unconfirmed")

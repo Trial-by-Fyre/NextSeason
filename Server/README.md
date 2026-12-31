@@ -1,6 +1,6 @@
 # NextSeason V2 backend
 
-Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24 and the Phase 2 registration, entitlements and sync server from #25. The protocol is in #23, the Phase 1 design decisions in #24, and the Phase 2 design in [`Documentation/V2/phase2-design.md`](../Documentation/V2/phase2-design.md), with later decisions in #25.
+Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24 and the Phase 2 registration, entitlements and sync server from #25. The protocol is in #23. The full designs are [Phase 1](../Documentation/V2/phase1-design.md) and [Phase 2](../Documentation/V2/phase2-design.md), with later decisions in #24 and #25.
 
 The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until #26/#27.
 

@@ -112,10 +112,6 @@
             argument = "-RecoveryFixtureOpenFailures 1"
             isEnabled = "NO">
          </CommandLineArgument>
-         <CommandLineArgument
-            argument = "-RecoveryFixtureOpenFailures 0"
-            isEnabled = "YES">
-         </CommandLineArgument>
       </CommandLineArguments>
    </LaunchAction>
    <ProfileAction

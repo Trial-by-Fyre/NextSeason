@@ -13,6 +13,8 @@ import SwiftData
 /// Any fixture argument makes the app use a disposable store and an isolated
 /// defaults suite for store-tied state, and makes Reset Local Data skip clearing
 /// delivered and pending notifications (they may belong to the real watchlist).
+/// It also keeps the V2 backend off (`BackendFeatureFlag`), so the disposable
+/// watchlist never replaces the real one on the server.
 ///
 /// - `-RecoveryFixtureOpenFailures N`: the first `N` compositions in this
 ///   process throw (at launch, then on each Reset Local Data or Try Again);

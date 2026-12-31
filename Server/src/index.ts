@@ -123,12 +123,15 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
       return;
     case CRON_DAILY:
       await runJob(env, "retention", 24 * 60 * 60_000, async (ctx) => {
+        // Read-only, and first, so a failure in a later step can't lose the
+        // day's report, nor the report stop those steps.
+        await reportLegacyAttestations(env.DB)
+          .catch((error) => log("job_failed", { job: "attestation_report", code: errorCode(error) }));
         await purge(env.DB, ctx);
         await purgeJournal(env.JOURNAL);
         await runLifecycle(env, ctx, flags);
         await cleanupUnknownShows(env.DB, ctx);
         await runHistoryRecovery(env, services, ctx, historyLimits(env, flags));
-        await reportLegacyAttestations(env.DB);
       });
       return;
   }

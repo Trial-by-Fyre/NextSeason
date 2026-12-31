@@ -125,8 +125,9 @@ export async function lookupStatus(deps: LookupDeps, otid: string, options: { fo
         // tracking the response time, but that isn't documented, so the
         // defensive rule applies before production. Applied only under the
         // version check (F6), so it loses to any notification merged after
-        // the lookup started; a notification signed later still wins.
-        orderKey: state.now, source: "lookup", expectedVersion: state.version ?? 0, affirmative,
+        // the lookup started; a notification signed later still wins. The key
+        // orders statuses only: undoing a refund goes by Apple's signedDate.
+        orderKey: state.now, transactionSignedAt: tx.signedDate, source: "lookup", expectedVersion: state.version ?? 0, affirmative,
         lastExpiresDate: tx.expiresDate, graceExpiresDate: renewal.gracePeriodExpiresDate,
       });
     }

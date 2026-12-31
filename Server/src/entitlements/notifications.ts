@@ -75,6 +75,10 @@ export async function ingestNotification(
     },
   );
   if (!merged.ok) return "retry";
+  // The UUID insert is the batch's first statement. If it changed nothing,
+  // another request recorded this notification since the check above, and the
+  // gate kept every fact statement from applying.
+  if ((merged.results[0]?.meta.changes ?? 0) === 0) return "duplicate";
   return facts ? "applied" : "recorded";
 }
 
@@ -128,6 +132,17 @@ export async function runHistoryRecovery(
   const main = await readCheckpoint<{ at: number }>(db, "history_main");
   let window = await readCheckpoint<RecoveryWindow>(db, "history_recovery");
   const now = ctx.start;
+  // Per-run counts for operators (Dec 30 validation): Sandbox history lagged
+  // delivery by a few minutes, and without counts a run that found nothing
+  // looked the same as one that dropped items. `applied` means newly recorded
+  // with its facts merged, even if its status lost to a newer one. `fetched`
+  // counts whole pages, so it exceeds the other counts when a run stops partway
+  // through a page; the next run fetches that page again.
+  const counts = { pages: 0, fetched: 0, applied: 0, recorded: 0, duplicate: 0, invalid: 0 };
+  const report = <T extends string>(outcome: T): T => {
+    log("history_recovery", { outcome, ...counts, ...(window ? { windowStart: window.startDate, windowEnd: window.endDate } : {}) });
+    return outcome;
+  };
   const save = (name: string, value: unknown) => mustCommit(db, ctx, (g) => [
     db.prepare(
       `INSERT INTO checkpoints (name, value_json, updated_at) SELECT ?1, ?2, ${NOW_MS} WHERE ${g.where}
@@ -137,7 +152,7 @@ export async function runHistoryRecovery(
   if (!window) {
     if (!main) {
       await save("history_main", { at: now });
-      return "idle";
+      return report("idle");
     }
     const retention = (env.BACKEND === "prod" ? 180 : 30) * DAY;
     const startDate = main.at - HISTORY_OVERLAP_MS;
@@ -153,20 +168,12 @@ export async function runHistoryRecovery(
         ),
       ]);
       await save("history_main", { at: now });
-      return "fallback";
+      return report("fallback");
     }
     window = { startDate, endDate: now, token: null, pages: 0 };
     await save("history_recovery", window);
   }
   const deadline = Date.now() + (limits.ms ?? 120_000);
-  // Per-run counts for operators (Dec 30 validation): Sandbox history lagged
-  // delivery by a few minutes, and without counts a run that found nothing
-  // looked the same as one that dropped items.
-  const counts = { pages: 0, fetched: 0, applied: 0, recorded: 0, duplicate: 0, invalid: 0 };
-  const report = <T extends string>(outcome: T): T => {
-    log("history_recovery", { outcome, ...counts, windowStart: window!.startDate, windowEnd: window!.endDate });
-    return outcome;
-  };
   for (let page = 0; page < (limits.pages ?? 10) && Date.now() < deadline; page++) {
     const budget = await incrementMany(db, ctx, [{ name: "apple_history", windowMs: 3_600_000, limit: limits.historyHourly }]);
     if (!budget.admitted) return report("unavailable");

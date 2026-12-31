@@ -41,6 +41,11 @@ export interface StatusFact {
   /** Notification: its signedDate. Lookup: the lookup's start time on the
    *  database clock (R5, replacing signedRenewalInfo.signedDate; §5.3). */
   orderKey: number;
+  /** Lookup only: signedDate of the transaction JWS that came with the status.
+   *  Reinstating a refunded transaction needs this to be later than the
+   *  revocation; the order key is our own clock and proves nothing about when
+   *  Apple signed the evidence (spec §4.2 rule 3). */
+  transactionSignedAt?: number;
   source: "notification" | "lookup";
   /** Lookup only: sub_status.version read before calling Apple (F6). */
   expectedVersion?: number;
@@ -277,23 +282,49 @@ export function mergeStatements(
           WHERE op_id = ?1 AND ${where}`,
       ).bind(journaled.opId, s.originalTransactionId, marker));
     }
+    if (mode === "live" && s.source === "notification") {
+      // A notification we hadn't seen, whose status lost to a lookup's order
+      // key but disagrees with it: one of the two is out of date, so ask Apple
+      // again. The version bump makes a lookup already in flight fail its F6
+      // check, so it can't clear the request. Past-period types always ask for
+      // a refresh (above) and need the same protection when they don't apply.
+      // Runs once per notification: the caller gates every statement on having
+      // just recorded its UUID, so a redelivery or history copy does nothing.
+      const past = s.notificationType !== undefined && PAST_PERIOD_TYPES.has(s.notificationType) ? 1 : 0;
+      const lost = `EXISTS (SELECT 1 FROM sub_status WHERE original_transaction_id = ?1 AND status_mutation IS NOT ?2
+        AND (?3 = 1 OR (status_source = 'lookup'
+          AND (status <> ?4 OR last_transaction_id <> ?5 OR status_expires_date IS NOT ?6
+            OR (?4 = 4 AND status_grace_expires_date IS NOT ?7)))))`;
+      const params = [s.originalTransactionId, marker, past, s.status, s.lastTransactionId, s.lastExpiresDate ?? null, s.graceExpiresDate ?? null];
+      out.push(db.prepare(
+        `INSERT INTO apple_lookups (original_transaction_id, refresh_required) SELECT ?1, 1 WHERE ${lost} AND ${where}
+         ON CONFLICT (original_transaction_id) DO UPDATE SET refresh_required = 1`,
+      ).bind(...params));
+      out.push(db.prepare(
+        `UPDATE sub_status SET version = version + 1 WHERE original_transaction_id = ?1 AND ${lost} AND ${where}`,
+      ).bind(...params));
+    }
     if (affirmative) {
-      // An authoritative affirmative status signed after a revocation of the
-      // same transaction reinstates it (spec rule 3), and clears the pinned
-      // grace deadline (§5.6), but only if this status is the one now stored.
+      // Both effects need this very update to have been applied (H3's marker):
+      // an equal status that changed nothing must not clear a grace deadline
+      // pinned since, or reinstate anything.
       const applied = `EXISTS (SELECT 1 FROM sub_status WHERE original_transaction_id = ?1
-        AND status_order_key = ?2 AND last_transaction_id = ?3 AND status IN (1, 4))`;
-      if (s.source === "lookup") {
+        AND status_mutation = ?2 AND last_transaction_id = ?3 AND status IN (1, 4))`;
+      if (s.source === "lookup" && s.transactionSignedAt !== undefined) {
+        // An authoritative affirmative status reinstates a revoked transaction
+        // (spec rule 3) only if Apple signed that transaction, without a
+        // revocation, after signing the revocation. Ties favor the revocation.
         out.push(db.prepare(
-          `UPDATE sub_transactions SET reversal_signed_at = ${nmax("reversal_signed_at", "?2")}
-            WHERE transaction_id = ?3 AND revocation_signed_at IS NOT NULL AND revocation_signed_at < ?2
+          `UPDATE sub_transactions SET reversal_signed_at = ${nmax("reversal_signed_at", "?4")}
+            WHERE transaction_id = ?3 AND revocation_signed_at IS NOT NULL AND revocation_signed_at < ?4
               AND ${applied} AND ${where}`,
-        ).bind(s.originalTransactionId, s.orderKey, s.lastTransactionId));
+        ).bind(s.originalTransactionId, marker, s.lastTransactionId, s.transactionSignedAt));
       }
+      // Clears the pinned grace deadline (§5.6).
       out.push(db.prepare(
         `UPDATE entitlement_counters SET uncertain_since = NULL
           WHERE entitlement_kind = 'subscription' AND entitlement_id = ?1 AND ${applied} AND ${where}`,
-      ).bind(s.originalTransactionId, s.orderKey, s.lastTransactionId));
+      ).bind(s.originalTransactionId, marker, s.lastTransactionId));
     }
   }
   for (const otid of subjectsOf(facts)) {

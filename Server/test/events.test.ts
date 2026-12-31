@@ -13,13 +13,13 @@ async function seedShow(id = 123) {
 const observation = (
   version: number,
   changes: Observation["changes"] = [],
-  expectedRevision: number | null = null,
+  expectedSeq: number | null = null,
   snapshot: Record<string, unknown> = { status: "Running", version },
 ): Observation => ({
   showId: 123,
   provider: "tvmaze",
   observedVersion: version,
-  expectedRevision,
+  expectedSeq,
   snapshot,
   complete: true,
   changes,
@@ -79,7 +79,7 @@ describe("recordObservation (design §4)", () => {
     const ctx = await openContext(db());
     await recordObservation(db(), ctx, observation(5));
     await recordObservation(db(), ctx, {
-      showId: 123, provider: "tvmaze", observedVersion: 6, expectedRevision: 1, complete: false, errorCode: "http_429",
+      showId: 123, provider: "tvmaze", observedVersion: 6, expectedSeq: 1, complete: false, errorCode: "http_429",
     });
     const row = await db().prepare(`SELECT observed_version, snapshot_json, last_error_code FROM provider_snapshots`)
       .first<{ observed_version: number; snapshot_json: string; last_error_code: string }>();
@@ -101,7 +101,7 @@ describe("recordObservation (design §4)", () => {
     const ctx = await openContext(db());
     await expect(
       recordObservation(db(), ctx, {
-        showId: 1, provider: "p", observedVersion: 1, expectedRevision: null, complete: false, changes: [seasonAnnounced],
+        showId: 1, provider: "p", observedVersion: 1, expectedSeq: null, complete: false, changes: [seasonAnnounced],
       }),
     ).rejects.toThrow();
   });
@@ -142,19 +142,71 @@ describe("recordObservation (design §4)", () => {
     expect(late).toEqual({ ok: false, reason: "lease_lost" });
     expect(await count(`SELECT COUNT(*) FROM events`)).toBe(0);
     const failed = await recordObservation(db(), ctx, {
-      showId: 123, provider: "tvmaze", observedVersion: 2, expectedRevision: 1, complete: false, lease,
+      showId: 123, provider: "tvmaze", observedVersion: 2, expectedSeq: 1, complete: false, lease,
     });
     expect(failed).toEqual({ ok: false, reason: "lease_lost" });
   });
 
-  it("same version: identical payload changes nothing; a different payload is a correction (P1-36, F5)", async () => {
+  // Changed by #26 §2.2a: an identical response now counts as validated and may
+  // carry an event, because a soft change is confirmed by a second identical
+  // check. Stale writers are still stopped by write_seq, replays by event_key.
+  it("same version: an identical payload validates without a new revision; a different one is a correction (P1-36, P3-57)", async () => {
     await seedShow();
     const ctx = await openContext(db());
     await recordObservation(db(), ctx, observation(5));
+    await db().prepare(`UPDATE provider_snapshots SET last_validated_at = 1, last_checked_at = 1, last_good_at = 1`).run();
     const same = await recordObservation(db(), ctx, observation(5, [seasonAnnounced], 1));
-    expect(same).toMatchObject({ ok: true, applied: false, revision: 1, newEvents: 0 });
+    expect(same).toMatchObject({ ok: true, accepted: true, applied: false, revision: 1, newEvents: 1 });
+    expect(await row()).toMatchObject({ revision: 1, write_seq: 2, last_good_at: 1 });
+    expect((await row()).last_validated_at).toBeGreaterThan(1);
     const corrected = await recordObservation(db(), ctx,
-      observation(5, [seasonAnnounced], 1, { status: "Running", version: 5, seasons: 5 }));
-    expect(corrected).toMatchObject({ ok: true, applied: true, revision: 2, newEvents: 1 });
+      observation(5, [], 2, { status: "Running", version: 5, seasons: 5 }));
+    expect(corrected).toMatchObject({ ok: true, applied: true, revision: 2 });
   });
+
+  it("a failure moves only the check time (P3-58)", async () => {
+    await seedShow();
+    const ctx = await openContext(db());
+    await recordObservation(db(), ctx, observation(5));
+    await db().prepare(`UPDATE provider_snapshots SET last_validated_at = 1, last_checked_at = 1`).run();
+    await recordObservation(db(), ctx, { ...observation(5, [], 1), complete: false, errorCode: "timeout" });
+    expect(await row()).toMatchObject({ last_validated_at: 1, last_error_code: "timeout", write_seq: 1 });
+    expect((await row()).last_checked_at).toBeGreaterThan(1);
+  });
+
+  it("a lower version applies only as a confirmed correction; held responses keep the data (P3-59)", async () => {
+    await seedShow();
+    const ctx = await openContext(db());
+    await recordObservation(db(), ctx, observation(9));
+    const held = await recordObservation(db(), ctx, {
+      showId: 123, provider: "tvmaze", observedVersion: 3, expectedSeq: 1, complete: true, mode: "held",
+      classifier: { pending: 1 }, errorCode: "older_version",
+    });
+    expect(held).toMatchObject({ ok: true, accepted: false, applied: false });
+    expect(await row()).toMatchObject({ observed_version: 9, revision: 1, write_seq: 2, classifier_json: `{"pending":1}` });
+    const fixed = await recordObservation(db(), ctx, { ...observation(3, [], 2), mode: "correction", classifier: {} });
+    expect(fixed).toMatchObject({ ok: true, applied: true, revision: 2 });
+    expect(await row()).toMatchObject({ observed_version: 3, classifier_json: "{}" });
+  });
+
+  it("a calendar change leaves version and validation alone (P3-60)", async () => {
+    await seedShow();
+    const ctx = await openContext(db());
+    await recordObservation(db(), ctx, observation(9));
+    await db().prepare(`UPDATE provider_snapshots SET last_validated_at = 1, last_checked_at = 1`).run();
+    const out = await recordObservation(db(), ctx, { ...observation(0, [seasonAnnounced], 1, { status: "airing" }), mode: "calendar" });
+    expect(out).toMatchObject({ ok: true, applied: true, revision: 2, newEvents: 1 });
+    expect(await row()).toMatchObject({ observed_version: 9, last_validated_at: 1, last_checked_at: 1 });
+  });
+
+  it("an oversized snapshot is refused and last-known-good stays (P3-85)", async () => {
+    await seedShow();
+    const ctx = await openContext(db());
+    await recordObservation(db(), ctx, observation(1));
+    await recordObservation(db(), ctx, observation(2, [seasonAnnounced], 1, { big: "é".repeat(600_000) }));
+    expect(await row()).toMatchObject({ observed_version: 1, last_error_code: "snapshot_too_large" });
+    expect(await count(`SELECT COUNT(*) FROM events`)).toBe(0);
+  });
+
+  const row = async () => (await db().prepare(`SELECT * FROM provider_snapshots`).first<Record<string, any>>())!;
 });

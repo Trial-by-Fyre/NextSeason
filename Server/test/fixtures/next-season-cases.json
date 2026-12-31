@@ -1,0 +1,24 @@
+{
+  "comment": "Shared cases for the season status rules (NextSeasonCalculator.swift and src/tvmaze/seasons.ts). All are evaluated on the UTC day `today`. The server switches to airing at 12:00 UTC, so it uses that time.",
+  "today": "2026-06-14",
+  "cases": [
+    { "name": "future-dated season", "status": "Running", "seasons": [[1, "2024-01-01", "2024-03-01"], [2, "2026-09-01", null]], "expected": "scheduled:2:2026-09-01" },
+    { "name": "undated upcoming season", "status": "Running", "seasons": [[1, "2022-02-18", "2022-04-08"], [2, "2025-01-17", "2025-03-21"], [3, null, null]], "expected": "announced:3" },
+    { "name": "latest season still on air", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, "2026-06-01", null]], "expected": "airing:2" },
+    { "name": "between seasons", "status": "Running", "seasons": [[1, "2024-01-01", "2024-03-01"], [2, "2025-01-01", "2025-03-01"]], "expected": "returning" },
+    { "name": "ended", "status": "Ended", "seasons": [[1, "2007-09-24", "2008-05-19"], [12, "2018-09-24", "2019-05-16"]], "expected": "ended" },
+    { "name": "brand-new first season", "status": "To Be Determined", "seasons": [[1, "2026-12-01", null]], "expected": "scheduled:1:2026-12-01" },
+    { "name": "specials are ignored", "status": "Running", "seasons": [[0, "2026-06-01", null], [1, "2024-01-01", "2024-03-01"], [2, null, null]], "expected": "announced:2" },
+    { "name": "seasons numbered by year", "status": "Running", "seasons": [[2025, "2025-01-01", "2025-12-15"], [2026, "2026-01-05", null]], "expected": "airing:2026" },
+    { "name": "episode 1 dates a new season", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"]], "next": [2, 1, "2026-08-01"], "expected": "scheduled:2:2026-08-01" },
+    { "name": "episode 1 dates an undated row", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, null, null]], "next": [2, 1, "2026-08-01"], "expected": "scheduled:2:2026-08-01" },
+    { "name": "episode 8 isn't a premiere", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, null, null]], "next": [2, 8, "2026-08-01"], "expected": "announced:2" },
+    { "name": "a special isn't a premiere", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, null, null]], "next": [2, null, "2026-08-01"], "expected": "announced:2" },
+    { "name": "episode 8 today", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, null, null]], "next": [2, 8, "2026-06-14"], "expected": "announced:2" },
+    { "name": "episode 1 today", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, null, null]], "next": [2, 1, "2026-06-14"], "expected": "airing:2" },
+    { "name": "later episode, no season row", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"]], "next": [2, 8, "2026-08-01"], "expected": "announced:2" },
+    { "name": "season ends today", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, "2026-06-01", "2026-06-14"]], "expected": "airing:2" },
+    { "name": "undated season while another airs", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"], [2, "2026-06-01", null], [3, null, null]], "expected": "airing:2" },
+    { "name": "undated next episode", "status": "Running", "seasons": [[1, "2025-01-01", "2025-03-01"]], "next": [2, 1, null], "expected": "announced:2" }
+  ]
+}

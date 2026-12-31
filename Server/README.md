@@ -11,7 +11,11 @@ New registrations are controlled by two separate switches, both off by default:
 
 **To stop all new registrations, turn off both.** Neither switch turns off the rest of the API: installations that already have a credential can still sync and delete their data, and App Store notifications are still accepted.
 
-Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Provider polling arrives in #26, and fan-out and APNs in #27.
+Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Fan-out and APNs arrive in #27; until then, fan-out rows complete without deliveries.
+
+## Provider Worker
+
+Provider polling (#26) runs in a second Worker per backend, `src/provider.ts` with `wrangler.provider.jsonc`. It has no public address and its own CPU limit, so slow or failing provider work can't affect the API or dispatch. It uses the same databases, so the database IDs in both files must match, and both Workers are deployed together. `tvmaze_enabled` is off by default. The restore runbook covers it without extra steps: it reads the maintenance flag before every run, and its writes are fenced like all others.
 
 ## Layout
 
@@ -28,6 +32,8 @@ Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal
 | `src/entitlements` | StoreKit verification, App Store Server API, facts merge, effective plan, link admission, notifications, status job |
 | `src/watchlist.ts`, `src/apns-token.ts`, `src/projection.ts`, `src/admission.ts`, `src/current.ts` | Watchlist snapshots, tokens, monitoring projection, show admission, current state |
 | `src/security` | The security-operation catalog (live, owner requests and replay share it), the replay job and owner requests |
+| `src/provider.ts`, `src/tvmaze` | The provider Worker: TVMaze client, season rules, event classification and the runner |
+| `src/demand.ts`, `src/breaker.ts` | Which shows need watching; one runner per provider and its outage breaker |
 | `src/lifecycle.ts` | Provisional expiry, orphan purge, Phase 2 retention |
 | `scripts/restore` | Owner-run restore runbook. The tests execute the same SQL files. |
 | `scripts/ops/security-op.sh` | Owner security operations (suspend, reset, claims, `config-set`, …), executed by the Worker as journaled owner requests |
@@ -56,4 +62,4 @@ Fault scenarios in the tests are deterministic interleavings within one process:
 - Queue messages and cross-database references use random UUIDs. Token versions are random 128-bit values, compared only for equality.
 - Never log credentials, tokens, JWS, receipts or Watchlists. Use `log()` from `src/log.ts`.
 - Secrets (Wrangler secrets, never committed): `NOTIFICATION_PATH`, `APPLE_API_ISSUER_ID`, `APPLE_API_KEY_ID`, `APPLE_API_PRIVATE_KEY`, and on `dev` only `STOREKIT_TEST_ROOT_B64`. `TEAM_ID` (JTVUXCB28U, owner-confirmed) is set per backend in `wrangler.jsonc`.
-- Database IDs in `wrangler.jsonc` are placeholders. Creating resources, applying remote migrations, deploying and running the scripts in `scripts/` all change hosted state and need the owner's explicit approval.
+- Database IDs in `wrangler.jsonc` and `wrangler.provider.jsonc` are placeholders. Creating resources, applying remote migrations, deploying and running the scripts in `scripts/` all change hosted state and need the owner's explicit approval.

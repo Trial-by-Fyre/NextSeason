@@ -21,7 +21,7 @@ export function bumpProjection(db: D1Database, where: string, idsSql: string, ..
 export function monitoringOff(db: D1Database, where: string, installationId: string): D1PreparedStatement[] {
   return [
     db.prepare(
-      `UPDATE watchlist_associations SET needs_fresh_state = 1, effective_monitoring = 0
+      `UPDATE watchlist_associations SET needs_fresh_state = 1, effective_monitoring = 0, monitored_since = NULL
         WHERE installation_id = ? AND effective_monitoring = 1 AND ${where}`,
     ).bind(installationId),
     db.prepare(

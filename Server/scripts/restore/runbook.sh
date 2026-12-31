@@ -30,6 +30,10 @@
 #                              (any time; starts its 90-day retention). 'applied' also
 #                              submits the action as an owner request, which the Worker
 #                              refuses if a later operation on the subject exists (F10)
+#
+# The provider Worker (wrangler.provider.jsonc, #26) needs no step of its own: it
+# reads the maintenance flag before every run, and step 1's fence stops a run
+# already in progress. Both Workers must be on the same version after a restore.
 set -euo pipefail
 
 env_name=${1:?backend}; step=${2:?step}; restore_id=${3:?restore id}

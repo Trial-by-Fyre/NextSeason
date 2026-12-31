@@ -113,7 +113,8 @@ export async function handleWatchlist(rc: RequestContext): Promise<Response> {
                 projection_token = ${RANDOM_TOKEN}, projection_due_at = ${NOW_MS},
                 country = ?4,
                 country_baseline_seq = CASE WHEN ?5 = 1 THEN (SELECT COALESCE(MAX(seq), 0) FROM events)
-                                            ELSE country_baseline_seq END
+                                            ELSE country_baseline_seq END,
+                country_changed_at = CASE WHEN ?5 = 1 THEN ${NOW_MS} ELSE country_changed_at END
           WHERE id = ?1 AND ${g.where}`,
       ).bind(auth.installationId, snapshot.revision, hash, snapshot.country, countryChanged ? 1 : 0),
       // A country change sets a new regional baseline and suppresses pending

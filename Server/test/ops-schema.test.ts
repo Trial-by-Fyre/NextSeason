@@ -56,6 +56,29 @@ describe("heartbeats and alerts (design §8)", () => {
     expect(await watchdog(db(), ctx, normal)).toEqual(["maintenance"]);
   });
 
+  it("the provider Worker never started: alert, unless it is off or was just switched on (P3-125)", async () => {
+    const ctx = await openContext(db());
+    const on = { maintenance: false, dispatchEnabled: true, tvmazeEnabled: true };
+    expect(await watchdog(db(), ctx, { ...on, tvmazeEnabled: false })).toEqual([]);
+    expect(await watchdog(db(), ctx, { ...on, maintenance: true })).toEqual([]);
+    expect(await watchdog(db(), ctx, on)).toEqual(["tvmaze"]);
+    expect(await count(`SELECT COUNT(*) FROM alerts WHERE key = 'heartbeat_stale:tvmaze' AND state = 'open'`)).toBe(1);
+    const switched = (value: string, ago: number) => db().prepare(`INSERT INTO config_ops (op_id, key, value, at) VALUES (?, 'tvmaze_enabled', ?, ?)`)
+      .bind(crypto.randomUUID(), value, Date.now() - ago).run();
+    await switched("1", 7 * 60_000);
+    expect(await watchdog(db(), ctx, on)).toEqual(["tvmaze"]);
+    await switched("1", 60_000);
+    expect(await watchdog(db(), ctx, on)).toEqual([]);
+    // Nor does a heartbeat from before it was switched off count against it yet.
+    await heartbeatStart(db(), ctx, "tvmaze", 120_000);
+    await db().prepare(`UPDATE heartbeats SET last_success_at = 0`).run();
+    expect(await watchdog(db(), ctx, on)).toEqual([]);
+    await db().prepare(`UPDATE config_ops SET at = 0`).run();
+    expect(await watchdog(db(), ctx, on)).toEqual(["tvmaze"]);
+    await heartbeatFinish(db(), ctx, "tvmaze");
+    expect(await watchdog(db(), ctx, on)).toEqual([]);
+  });
+
   it("meters D1 rows per component", async () => {
     const ctx = await openContext(db());
     await heartbeatStart(db(), ctx, "x", 1000);

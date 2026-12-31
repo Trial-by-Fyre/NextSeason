@@ -191,12 +191,12 @@ async function event(env: ValidationEnv) {
       .bind(SHOW_ID),
   ]);
   const current = await db.prepare(
-    `SELECT revision, observed_version FROM provider_snapshots WHERE show_id = ? AND provider = 'validation' AND scope = ''`,
-  ).bind(SHOW_ID).first<{ revision: number; observed_version: number }>();
+    `SELECT write_seq, observed_version FROM provider_snapshots WHERE show_id = ? AND provider = 'validation' AND scope = ''`,
+  ).bind(SHOW_ID).first<{ write_seq: number; observed_version: number }>();
   const version = (current?.observed_version ?? 0) + 1;
   const key = `validation:${newId()}`;
   const outcome = await recordObservation(db, ctx, {
-    showId: SHOW_ID, provider: "validation", observedVersion: version, expectedRevision: current?.revision ?? null,
+    showId: SHOW_ID, provider: "validation", observedVersion: version, expectedSeq: current?.write_seq ?? null,
     snapshot: { version }, complete: true, changes: [{ eventKey: key, kind: "validation", payload: {} }],
   });
   const seq = await db.prepare(`SELECT seq FROM events WHERE event_key = ?`).bind(key).first<{ seq: number }>();

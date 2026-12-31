@@ -142,7 +142,7 @@ export const CATALOG: Record<string, ActionDef> = {
         ).bind(null, null, id, gen),
         ...displaceLinksIf(c, id, behindNow, gen),
         c.db.prepare(
-          `UPDATE watchlist_associations SET needs_fresh_state = 1, effective_monitoring = 0
+          `UPDATE watchlist_associations SET needs_fresh_state = 1, effective_monitoring = 0, monitored_since = NULL
             WHERE installation_id = ?1 AND effective_monitoring = 1
               AND EXISTS (SELECT 1 FROM installations WHERE ${behind}) AND ${c.where}`,
         ).bind(id, gen),

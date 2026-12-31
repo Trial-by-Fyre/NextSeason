@@ -113,6 +113,8 @@ export async function projectInstallation(
     const target = (a: AssociationRow) => (eligible.has(a.show_id) && a.validation !== "invalid" ? 1 : 0);
     const turnsOff = associations.some((a) => a.effective_monitoring === 1 && target(a) === 0);
     const on = associations.filter((a) => target(a) === 1).map((a) => a.show_id);
+    // Whether the show would be monitored if it were valid (#26 §2.1).
+    const eligibleIds = associations.filter((a) => eligible.has(a.show_id)).map((a) => a.show_id);
     const pin = graceToPin(result, inputs.subscriptions, now);
     const dueAt = Math.min(result.validUntil ?? now + 24 * 3_600_000, now + 24 * 3_600_000, ...(provisionalDue(inst, now)));
 
@@ -122,11 +124,16 @@ export async function projectInstallation(
         `UPDATE watchlist_associations
             SET needs_fresh_state = CASE WHEN effective_monitoring = 1 AND show_id NOT IN (SELECT value FROM json_each(?2))
                                          THEN 1 ELSE needs_fresh_state END,
+                monitored_since = CASE WHEN show_id NOT IN (SELECT value FROM json_each(?2)) THEN NULL
+                                       WHEN effective_monitoring = 1 AND monitored_since IS NOT NULL THEN monitored_since
+                                       ELSE ${NOW_MS} END,
+                eligible = CASE WHEN show_id IN (SELECT value FROM json_each(?3)) THEN 1 ELSE 0 END,
                 effective_monitoring = CASE WHEN show_id IN (SELECT value FROM json_each(?2)) THEN 1 ELSE 0 END
           WHERE installation_id = ?1
-            AND effective_monitoring <> CASE WHEN show_id IN (SELECT value FROM json_each(?2)) THEN 1 ELSE 0 END
+            AND (effective_monitoring <> CASE WHEN show_id IN (SELECT value FROM json_each(?2)) THEN 1 ELSE 0 END
+              OR eligible <> CASE WHEN show_id IN (SELECT value FROM json_each(?3)) THEN 1 ELSE 0 END)
             AND ${g.where}`,
-      ).bind(installationId, JSON.stringify(on)),
+      ).bind(installationId, JSON.stringify(on), JSON.stringify(eligibleIds)),
       db.prepare(
         `UPDATE installations SET effective_plan = ?2, plan_reason = ?3, projection_due_at = ?4,
                 readiness_push_due_at = CASE WHEN ?5 = 1 THEN ${NOW_MS} ELSE readiness_push_due_at END

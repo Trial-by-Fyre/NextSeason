@@ -78,7 +78,7 @@ const ENQUEUED_EXPECTATION_MS = 3 * 60 * 60 * 1000;
 export async function watchdog(
   db: D1Database,
   ctx: WriteContext,
-  options: { maintenance: boolean; dispatchEnabled: boolean },
+  options: { maintenance: boolean; dispatchEnabled: boolean; tvmazeEnabled?: boolean },
 ): Promise<string[]> {
   if (options.maintenance) return [];
   const { results } = await db
@@ -96,6 +96,11 @@ export async function watchdog(
     .all<{ name: string }>();
   let names = results.map((r) => r.name);
   if (!options.dispatchEnabled) names = names.filter((n) => n !== "dispatch");
+  // The provider Worker (#26) runs its job only while it is switched on. It is
+  // separate, so a missing deployment or cron leaves no heartbeat at all: that
+  // counts as stale too, once it has had time to start.
+  if (!options.tvmazeEnabled || (await justSwitchedOn(db, "tvmaze_enabled"))) names = names.filter((n) => n !== "tvmaze");
+  else if (!(await db.prepare(`SELECT 1 AS h FROM heartbeats WHERE name = 'tvmaze'`).first())) names.push("tvmaze");
   if (names.some((n) => CONSUMER_HEARTBEATS.includes(n))) {
     // Enqueued rows carry expected_by = enqueued_at + 3 h (outbox_inflight index).
     const waiting = await db
@@ -106,6 +111,13 @@ export async function watchdog(
   }
   for (const name of names) await raiseAlert(db, ctx, `heartbeat_stale:${name}`, "warning");
   return names;
+}
+
+const SWITCH_ON_GRACE_MS = 6 * 60 * 1000; // three runs
+
+async function justSwitchedOn(db: D1Database, key: string): Promise<boolean> {
+  return (await db.prepare(`SELECT 1 AS j FROM config_ops WHERE key = ?1 AND at > ${NOW_MS} - ?2 LIMIT 1`)
+    .bind(key, SWITCH_ON_GRACE_MS).first()) !== null;
 }
 
 export interface UsageDelta {

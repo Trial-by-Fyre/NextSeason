@@ -1,0 +1,54 @@
+// The provider Worker (#26 §2.3), one per backend. It has no public address,
+// only a cron trigger, and uses the same databases as the public Worker, so its
+// database IDs must match wrangler.jsonc. It has its own CPU limit: reading
+// provider data needs far more than the public Worker's 300 ms. Deploy both
+// together. The limit is provisional until the hosted run.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "nextseason-dev-provider",
+  "main": "src/provider.ts",
+  "compatibility_date": "2026-12-19",
+  "compatibility_flags": ["fetch_redirect_error", "nodejs_compat"],
+  "limits": { "cpu_ms": 10000 },
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "traces": { "enabled": true } },
+  "vars": { "BACKEND": "dev" },
+  "triggers": { "crons": ["*/2 * * * *"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "nextseason-dev-main",
+      "database_id": "00000000-0000-4000-8000-000000000241",
+      "migrations_dir": "migrations/main" },
+    { "binding": "JOURNAL", "database_name": "nextseason-dev-journal",
+      "database_id": "00000000-0000-4000-8000-000000000242",
+      "migrations_dir": "migrations/journal" }
+  ],
+  "env": {
+    "beta": {
+      "name": "nextseason-beta-provider",
+      "vars": { "BACKEND": "beta" },
+      "triggers": { "crons": ["*/2 * * * *"] },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "nextseason-beta-main",
+          "database_id": "00000000-0000-4000-8000-000000000243",
+          "migrations_dir": "migrations/main" },
+        { "binding": "JOURNAL", "database_name": "nextseason-beta-journal",
+          "database_id": "00000000-0000-4000-8000-000000000244",
+          "migrations_dir": "migrations/journal" }
+      ]
+    },
+    "prod": {
+      "name": "nextseason-prod-provider",
+      "vars": { "BACKEND": "prod" },
+      "triggers": { "crons": ["*/2 * * * *"] },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "nextseason-prod-main",
+          "database_id": "00000000-0000-4000-8000-000000000245",
+          "migrations_dir": "migrations/main" },
+        { "binding": "JOURNAL", "database_name": "nextseason-prod-journal",
+          "database_id": "00000000-0000-4000-8000-000000000246",
+          "migrations_dir": "migrations/journal" }
+      ]
+    }
+  }
+}

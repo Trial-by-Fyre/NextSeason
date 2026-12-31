@@ -320,6 +320,28 @@ describe("complimentary claims", () => {
     await projectInstallation(c.env, d.installationId);
     expect((await c.call("GET", "/v1/installations/current", { device: d })).body.effectivePlan).toBe("free");
   });
+
+  it("an approved claim survives deletion and links the new registration from evidence alone", async () => {
+    const c = new Client();
+    const d = await c.register();
+    expect((await claim(c, d, "A", 1)).body.claimStatus).toBe("pending");
+    const id = (await db().prepare(`SELECT id FROM complimentary_claims`).first<{ id: string }>())!.id;
+    const { runSqlFile } = await import("./sqlfiles");
+    const { runOwnerRequests } = await import("../src/security/owner-requests");
+    await runSqlFile(journal(), "owner-request.sql", { request_id: crypto.randomUUID(), op_id: crypto.randomUUID(), action: "complimentary_approved", subject: `claim:${id}`, args_json: "{}" });
+    expect(await runOwnerRequests(c.env)).toEqual({ done: 1 });
+    expect((await c.call("DELETE", "/v1/installations/current", { device: d })).status).toBe(204);
+
+    const again = await c.register();
+    expect(again.installationId).not.toBe(d.installationId);
+    const r = await c.call("POST", "/v1/entitlements/evidence", {
+      device: again, body: { evidenceRevision: 3, complete: true, appTransactionJWS: appTx("A"), transactionJWS: [] },
+    });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    await projectInstallation(c.env, again.installationId);
+    expect((await c.call("GET", "/v1/installations/current", { device: again })).body)
+      .toMatchObject({ effectivePlan: "plus", planReason: "complimentary" });
+  });
 });
 
 describe("P2-14: App Store Server API JWT", () => {

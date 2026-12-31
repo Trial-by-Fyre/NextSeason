@@ -9,20 +9,27 @@
 # Usage: scripts/restore/runbook.sh <dev|beta|prod> <step> <restore-id> [args]
 #   1                          maintenance on, fences, pause queues, start the drain clock
 #   2 <bookmark>               after the 11-min drain and resolver: Time Travel restore
+#   2 --timestamp <iso>        the same, with the bookmark looked up for a timestamp
+#                              (it can land minutes earlier: check the printed result)
 #   2 <bookmark> --already-restored
 #                              restore happened outside the runbook (canary alert):
 #                              record it, mark pending journal rows uncertain
 #   3                          re-apply main migrations if the restored schema is older
-#   4                          list journal rows to replay: every committed or uncertain
-#                              row of the last 31 days (#25 replays with replayOperation,
-#                              which skips operations the restored DB already has)
-#   4 --replayed               confirm the replay is done; only then is step 4 recorded
-#   5                          new epoch, fence and epoch mirror (also the abort path from 1)
+#   4                          ask the Worker's runbook-window job to replay (#25 §4.3) and
+#                              list the candidates: committed rows last applied within 31
+#                              days and every unreviewed uncertain row
+#   4 --status                 show the replay report and state (read-only)
+#   4 --replayed               confirm the replay is done; refused until the job reports done
+#   5                          new epoch, fence and epoch mirror (also the abort path from 1);
+#                              after a restore also: subscription refresh, no-downgrade
+#                              window, re-projection, and a config check against the journal
 #   6                          quota from checkpoints; reset restore-detection marks
 #   7                          requeue in-flight outbox rows, resume queues, maintenance off
 #   review <op-id> <applied|not_applied>
 #                              record the owner's review of an 'uncertain' journal row
-#                              (any time; starts its 90-day retention)
+#                              (any time; starts its 90-day retention). 'applied' also
+#                              submits the action as an owner request, which the Worker
+#                              refuses if a later operation on the subject exists (F10)
 set -euo pipefail
 
 env_name=${1:?backend}; step=${2:?step}; restore_id=${3:?restore id}
@@ -80,6 +87,15 @@ case "$step" in
     echo "Maintenance on. Step 2 is refused until 11 minutes from now and until no journal row is pending."
     ;;
   2)
+    if [[ "${4:-}" == "--timestamp" ]]; then
+      ts=${5:?timestamp}
+      [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$ ]] || { echo "timestamp must be ISO 8601 UTC, e.g. 2026-12-20T10:15:00Z" >&2; exit 2; }
+      require_step 1
+      info=$(wr d1 time-travel info "$main" --timestamp="$ts" --json)
+      bookmark=$(node -e 'const o = JSON.parse(process.argv[1]); process.stdout.write(String(o.bookmark ?? ""))' "$info")
+      echo "Bookmark for $ts: $bookmark"
+      set -- "$1" "$2" "$3" "$bookmark"
+    fi
     bookmark=${4:?bookmark}
     [[ "$bookmark" =~ ^[0-9a-f-]{16,128}$ ]] || { echo "bookmark looks wrong" >&2; exit 2; } # L2
     require_step 1
@@ -114,23 +130,43 @@ case "$step" in
   3)
     require_step 2
     wr d1 migrations apply "$main" --remote
-    d1 "$journal" "UPDATE flags SET runbook_step = 3 WHERE id = 1 AND runbook_step = 2 AND runbook_restore_id = '$restore_id'" >/dev/null
+    out=$(d1 "$journal" "$(render step3-journal.sql restore_id="$restore_id")"); expect_step "$out" 3
     ;;
   4)
-    require_step 2 3
-    if [[ "${4:-}" != "--replayed" ]]; then
-      d1 "$journal" "$(cat "$here/sql/step4-list-replay.sql")"
-      echo "Replay the rows above, in seq order, with the #25 handlers (replayOperation)."
-      echo "Then confirm with: $0 $env_name 4 $restore_id --replayed"
-      exit 0
-    fi
-    out=$(d1 "$journal" "$(render step4-journal.sql restore_id="$restore_id")"); expect_step "$out" 4
+    require_step 3
+    case "${4:-}" in
+      "")
+        out=$(d1 "$journal" "$(render step4-request-replay.sql restore_id="$restore_id")")
+        [[ "$(field "$out" replay_restore_id)" == "$restore_id" ]] || refuse "could not request the replay." "$out"
+        d1 "$journal" "$(cat "$here/sql/step4-list-replay.sql")"
+        echo "Replay requested ($(field "$out" replay_state)). The Worker's maintenance job replays the rows above"
+        echo "in seq order, a batch per minute. Watch it with: $0 $env_name 4 $restore_id --status"
+        echo "Then confirm with: $0 $env_name 4 $restore_id --replayed"
+        ;;
+      --status)
+        d1 "$journal" "$(render step4-replay-report.sql restore_id="$restore_id")"
+        ;;
+      --replayed)
+        out=$(d1 "$journal" "$(render step4-replay-report.sql restore_id="$restore_id")")
+        [[ "$(field "$out" replay_state)" == done ]] || refuse "the replay job has not finished (state: $(field "$out" replay_state))."
+        echo "Rows not applied because they were uncertain and loosen access: $(field "$out" not_applied) (review them later)."
+        out=$(d1 "$journal" "$(render step4-journal.sql restore_id="$restore_id")"); expect_step "$out" 4
+        ;;
+      *) echo "unknown step 4 option" >&2; exit 2 ;;
+    esac
     ;;
   5)
     require_step 1 4 5
     out=$(d1 "$journal" "$(render step5-journal.sql restore_id="$restore_id")"); expect_step "$out" 5
     epoch=$(field "$out" event_epoch); [[ "$epoch" =~ ^[0-9]+$ ]] || refuse "bad epoch" "$out" # L2
     d1 "$main" "$(render step5-main.sql fence="$(rand)" epoch="$epoch")" >/dev/null
+    if [[ -n "$(field "$out" runbook_bookmark)" ]]; then # a restore happened (not the abort path)
+      d1 "$main" "$(cat "$here/sql/step5-identity.sql")" >/dev/null
+      # Final check: every config key equals its latest journaled config-set.
+      expected=$(d1 "$journal" "$(cat "$here/sql/step5-config-journal.sql")")
+      actual=$(d1 "$main" "SELECT key, value FROM config")
+      node "$here/config-diff.mjs" "$expected" "$actual"
+    fi
     ;;
   6)
     require_step 5
@@ -156,6 +192,11 @@ case "$step" in
     [[ "$op_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "bad op id" >&2; exit 2; }
     case "$resolution" in applied|not_applied) ;; *) echo "resolution must be applied or not_applied" >&2; exit 2 ;; esac
     d1 "$journal" "$(render review-uncertain.sql op_id="$op_id" resolution="$resolution")"
+    if [[ "$resolution" == applied ]]; then
+      request_id=${6:-$(node -e 'process.stdout.write(crypto.randomUUID())')}
+      d1 "$journal" "$(render review-applied-request.sql op_id="$op_id" request_id="$request_id" new_op_id="$(node -e 'process.stdout.write(crypto.randomUUID())')")"
+      echo "Submitted as owner request $request_id. Check it with: scripts/ops/security-op.sh $env_name status $request_id"
+    fi
     ;;
   *) echo "unknown step" >&2; exit 2 ;;
 esac

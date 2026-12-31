@@ -15,3 +15,11 @@ export function sqlId(id: string): string {
 export function newId(): string {
   return crypto.randomUUID();
 }
+
+/** Prepares SQL that uses numbered parameters (?1, ?2, …) and binds only as
+ *  many values as its highest index, since D1 refuses extra bindings. */
+export function prepareNumbered(db: D1Database, sql: string, params: readonly unknown[]): D1PreparedStatement {
+  let max = 0;
+  for (const m of sql.matchAll(/\?(\d+)/g)) max = Math.max(max, Number(m[1]));
+  return db.prepare(sql).bind(...params.slice(0, max));
+}

@@ -1,4 +1,4 @@
-// NextSeason V2 backend (Issue #24). One Worker per backend: the top level is
+// NextSeason V2 backend (Issues #24, #25). One Worker per backend: the top level is
 // `dev`; `beta` and `prod` are Wrangler environments (spec §1.1). Database IDs
 // are placeholders: no remote resources exist yet, and creating them, applying
 // remote migrations or deploying needs the owner's explicit approval.
@@ -7,11 +7,14 @@
   "name": "nextseason-dev",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-19",
-  "compatibility_flags": ["fetch_redirect_error"],
+  // nodejs_compat: node-app-attest uses node:crypto (Phase 2 §1.4).
+  "compatibility_flags": ["fetch_redirect_error", "nodejs_compat"],
+  "limits": { "cpu_ms": 300 },
   "workers_dev": false,
   "preview_urls": false,
   "observability": { "enabled": true, "traces": { "enabled": true } },
-  "vars": { "BACKEND": "dev" },
+  "vars": { "BACKEND": "dev", "BUNDLE_ID": "com.TrialByFyre.NextSeason", "TEAM_ID": "JTVUXCB28U" },
+  "ratelimits": [{ "name": "IP_LIMITER", "namespace_id": "2501", "simple": { "limit": 60, "period": 60 } }],
   "triggers": { "crons": ["* * * * *", "*/5 * * * *", "17 3 * * *"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "nextseason-dev-main",
@@ -33,7 +36,8 @@
   "env": {
     "beta": {
       "name": "nextseason-beta",
-      "vars": { "BACKEND": "beta" },
+      "vars": { "BACKEND": "beta", "BUNDLE_ID": "com.TrialByFyre.NextSeason", "TEAM_ID": "JTVUXCB28U" },
+      "ratelimits": [{ "name": "IP_LIMITER", "namespace_id": "2502", "simple": { "limit": 60, "period": 60 } }],
       "triggers": { "crons": ["* * * * *", "*/5 * * * *", "17 3 * * *"] },
       "d1_databases": [
         { "binding": "DB", "database_name": "nextseason-beta-main",
@@ -55,7 +59,8 @@
     },
     "prod": {
       "name": "nextseason-prod",
-      "vars": { "BACKEND": "prod" },
+      "vars": { "BACKEND": "prod", "BUNDLE_ID": "com.TrialByFyre.NextSeason", "TEAM_ID": "JTVUXCB28U" },
+      "ratelimits": [{ "name": "IP_LIMITER", "namespace_id": "2503", "simple": { "limit": 60, "period": 60 } }],
       "triggers": { "crons": ["* * * * *", "*/5 * * * *", "17 3 * * *"] },
       "d1_databases": [
         { "binding": "DB", "database_name": "nextseason-prod-main",

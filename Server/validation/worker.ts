@@ -3,7 +3,7 @@
 // deleted afterwards. Never deployed to beta or prod. It is the normal Worker
 // plus bearer-protected /__validate/* routes and test outbox handlers.
 
-import worker, { handlers, queue, scheduled, type Env } from "../src/index";
+import { handlers, queue, scheduled, type Env } from "../src/index";
 import { guardedBatch, openContext } from "../src/db/guarded";
 import { NOW_MS, newId } from "../src/db/sql";
 import { recordObservation } from "../src/events";
@@ -208,11 +208,13 @@ async function event(env: ValidationEnv) {
   return { outcome: outcome.ok ? "ok" : outcome.reason, seq: seq?.seq ?? null };
 }
 
+const notFound = () => Response.json({ error: "not_found" }, { status: 404 });
+
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith("/__validate/")) return worker.fetch();
-    if (env.BACKEND !== "dev" || !(await authorized(request, env))) return worker.fetch();
+    if (!url.pathname.startsWith("/__validate/")) return notFound();
+    if (env.BACKEND !== "dev" || !(await authorized(request, env))) return notFound();
     const route = url.pathname.slice("/__validate/".length);
     const n = (k: string, d: number) => Math.min(Math.max(Number(url.searchParams.get(k) ?? d) || 0, 0), 900);
     switch (route) {
@@ -240,7 +242,7 @@ export default {
       case "token": return json(await token(env, request.method === "POST"));
       case "event": return json(await event(env));
       case "secop": return json(await securityOp(env));
-      default: return worker.fetch();
+      default: return notFound();
     }
   },
   async scheduled(controller, env): Promise<void> {

@@ -15,9 +15,11 @@ async function addFanout() {
   ).bind(crypto.randomUUID()).run();
 }
 
+const ctxStub = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} }) as unknown as ExecutionContext;
+
 describe("Worker entry points", () => {
-  it("has no public routes in Phase 1", async () => {
-    const response = await worker.fetch();
+  it("answers unknown routes with 404", async () => {
+    const response = await worker.fetch(new Request("https://dev.example/nope"), testEnv(new FakeQueue()), ctxStub());
     expect(response.status).toBe(404);
   });
 
@@ -26,8 +28,9 @@ describe("Worker entry points", () => {
     await addFanout();
     for (const cron of [CRON_DISPATCH, CRON_MAINTENANCE, CRON_DAILY]) await scheduled(cron, testEnv(queue));
     expect(queue.sent).toHaveLength(1);
-    expect(await count(`SELECT COUNT(*) FROM heartbeats WHERE last_success_at IS NOT NULL`)).toBe(3);
-    expect(await count(`SELECT COUNT(*) FROM usage_daily`)).toBe(3);
+    // dispatch, minute (Phase 2), maintenance, daily
+    expect(await count(`SELECT COUNT(*) FROM heartbeats WHERE last_success_at IS NOT NULL`)).toBe(4);
+    expect(await count(`SELECT COUNT(*) FROM usage_daily`)).toBe(4);
   });
 
   it("does nothing but the runbook-window resolver during maintenance", async () => {

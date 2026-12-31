@@ -33,6 +33,11 @@ export interface InstallationGuard {
   id: string;
   generation: number;
   allowedStatuses: readonly string[];
+  /** Extra condition on the installation row, evaluated inside the guard
+   *  statement (Phase 2 §6.3), for example `current_revision < 7`. Values must
+   *  be bound through `extraParams`; they follow the guard's own parameters. */
+  extraWhere?: string;
+  extraParams?: readonly unknown[];
 }
 
 export interface Guard {
@@ -96,16 +101,22 @@ export async function guardedBatch(
   let cleanup: D1PreparedStatement | undefined;
 
   if (options.installation) {
-    const { id, generation, allowedStatuses } = options.installation;
+    const { id, generation, allowedStatuses, extraWhere, extraParams = [] } = options.installation;
     if (allowedStatuses.length === 0) throw new Error("No allowed installation statuses");
     const statusList = allowedStatuses.map((_, i) => `?${i + 5}`).join(", ");
+    const genIndex = allowedStatuses.length + 5;
+    // Extra parameters are numbered after the generation; `?` placeholders in
+    // extraWhere are rewritten to those numbers.
+    let next = genIndex + 1;
+    const extra = extraWhere ? ` AND (${extraWhere.replace(/\?(?!\d)/g, () => `?${next++}`)})` : "";
+    if (next - genIndex - 1 !== extraParams.length) throw new Error("extraWhere parameter count mismatch");
     guardStatement = db
       .prepare(
         `UPDATE installations SET write_attempt = ?3
-          WHERE id = ?4 AND credential_generation = ?${allowedStatuses.length + 5}
-            AND status IN (${statusList}) AND ${fenceAndDeadline}`,
+          WHERE id = ?4 AND credential_generation = ?${genIndex}
+            AND status IN (${statusList}) AND ${fenceAndDeadline}${extra}`,
       )
-      .bind(ctx.fence, ctx.deadline, guardId, id, ...allowedStatuses, generation);
+      .bind(ctx.fence, ctx.deadline, guardId, id, ...allowedStatuses, generation, ...extraParams);
     where = `EXISTS (SELECT 1 FROM installations WHERE id = ${sqlId(id)} AND write_attempt = ${sqlId(guardId)})`;
   } else {
     guardStatement = db

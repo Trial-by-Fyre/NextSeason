@@ -236,7 +236,12 @@ describe("schema (design §9)", () => {
 describe("write discipline (P1-33)", () => {
   it("only src/db and the journal write to D1 directly", () => {
     const sources = import.meta.glob("../src/**/*.ts", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
-    const allowed = ["../src/db/guarded.ts", "../src/journal.ts", "../src/restore.ts"];
+    // Phase 2: replay and owner requests write only their own bookkeeping
+    // in the JOURNAL database; main-DB effects go through journal.ts.
+    const allowed = [
+      "../src/db/guarded.ts", "../src/journal.ts", "../src/restore.ts",
+      "../src/security/replay.ts", "../src/security/owner-requests.ts",
+    ];
     const offenders: string[] = [];
     for (const [file, text] of Object.entries(sources)) {
       if (allowed.includes(file)) continue;

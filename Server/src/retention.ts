@@ -7,7 +7,7 @@ import { NOW_MS } from "./db/sql";
 const DAY = 24 * 60 * 60 * 1000;
 export const PURGE_BATCH = 500;
 
-interface Rule {
+export interface Rule {
   name: string;
   statements: (db: D1Database, where: string) => D1PreparedStatement[];
 }
@@ -89,7 +89,7 @@ export const RULES: Rule[] = [
     statements: (db, where) => [
       db.prepare(
         `DELETE FROM installations WHERE id IN (SELECT id FROM installations
-           WHERE status = 'deleted' AND last_contact_at < ${olderThan(30)} LIMIT ${PURGE_BATCH}) AND ${where}`,
+           WHERE status = 'deleted' AND COALESCE(deleted_at, last_contact_at) < ${olderThan(30)} LIMIT ${PURGE_BATCH}) AND ${where}`,
       ),
     ],
   },

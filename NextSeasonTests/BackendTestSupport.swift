@@ -16,6 +16,7 @@ final class FakeSecretStore: BackendSecretStoring {
 
     private struct State {
         var items: [BackendSecretItem: Data] = [:]
+        var failingItem: BackendSecretItem?
         var writes = 0
         var isLocked = false
     }
@@ -29,6 +30,11 @@ final class FakeSecretStore: BackendSecretStoring {
         set { state.withLock { $0.isLocked = newValue } }
     }
 
+    /// The next write of `item` throws, as if the app ended just before it.
+    func failNextWrite(of item: BackendSecretItem) {
+        state.withLock { $0.failingItem = item }
+    }
+
     func read(_ item: BackendSecretItem) throws -> Data? {
         try state.withLock {
             if $0.isLocked { throw Locked() }
@@ -39,6 +45,10 @@ final class FakeSecretStore: BackendSecretStoring {
     func write(_ data: Data, for item: BackendSecretItem) throws {
         try state.withLock {
             if $0.isLocked { throw Locked() }
+            if $0.failingItem == item {
+                $0.failingItem = nil
+                throw Locked()
+            }
             $0.writes += 1
             $0.items[item] = data
         }

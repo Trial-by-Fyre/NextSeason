@@ -295,22 +295,36 @@ actor BackendClient {
                 backend = stored
                 return try stored != nil && currentCredential() != nil
             }
+            // For example TestFlight replaced by the App Store build. A credential
+            // must never be sent to a different backend.
+            if stored != nil, verified != stored { try resetRegistration() }
+            // Saved before the new name, so an interrupted switch is repeated.
+            dropClaimAnswer(unlessFrom: verified, stored: stored)
             if verified != stored {
-                // For example TestFlight replaced by the App Store build. A credential
-                // must never be sent to a different backend.
-                if stored != nil { try resetRegistration() }
-                // Checked separately: after deletion there is no stored backend.
-                if state.claim.backend != verified {
-                    state.claim = .init(code: state.claim.code)
-                }
                 try secrets.write(Data(verified.rawValue.utf8), for: .backendName)
-                persist()
             }
             backend = verified
             return true
         } catch {
             return false
         }
+    }
+
+    /// Another backend's claim answer means nothing to this one. Checked on every
+    /// resolve, not only when the stored name changes: the name is in the Keychain
+    /// and the claim in UserDefaults, so either can be saved without the other.
+    private func dropClaimAnswer(unlessFrom verified: BackendName, stored: BackendName?) {
+        let claim = state.claim
+        guard claim.backend != verified else { return }
+        // Earlier builds did not record the backend. While that registration lasts,
+        // its own backend gave the answer; otherwise the origin is unknown.
+        if claim.backend == nil, verified == stored,
+            [.registered, .provisional, .upgradePending].contains(state.phase)
+        {
+            return
+        }
+        state.claim = .init(code: claim.code)
+        if state.claim != claim { persist() }
     }
 
     private var storedBackend: BackendName? {

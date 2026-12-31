@@ -445,6 +445,55 @@ struct BackendSyncTests {
         #expect(await updated.state.claim.backend == backend)
     }
 
+    /// The Keychain and UserDefaults are not written together, so an app that ends
+    /// during a switch can leave the new backend's name beside the old claim answer.
+    /// `registered` stands for the reset of the registration being lost as well.
+    @Test(
+        "S7: a switch interrupted after saving the backend name still asks the new backend",
+        arguments: [
+            (200, #"{"claimStatus":"approved"}"#), (403, #"{"error":"claim_revoked"}"#),
+            (409, #"{"error":"claim_rejected","retryAfter":259200}"#),
+        ],
+        [
+            (BackendPhase.unregistered, true), (.unregistered, false), (.registered, true),
+            (.registered, false),
+        ])
+    func interruptedSwitch(
+        answer: (status: Int, body: String), saved: (phase: BackendPhase, hasClaimBackend: Bool)
+    ) async throws {
+        await claimThenDelete(status: answer.status, body: answer.body)
+        var state = try #require(harness.stateStore.load())
+        state.phase = saved.phase
+        if !saved.hasClaimBackend { state = try withoutClaimBackend(state) }
+        harness.stateStore.save(state)
+        harness.secrets.seed(BackendName.prod.rawValue, for: .backendName)
+
+        let relaunched = harness.client(backend: .prod)
+        await relaunched.activate()
+        #expect(await relaunched.state.phase == .registered)
+        let claims = await harness.server.requests(.claim)
+        #expect(claims.map(\.backend) == [.beta, .prod])
+        #expect(Set(claims.compactMap { $0.json["claimCode"] as? String }).count == 1)
+        #expect(await relaunched.state.claim.backend == .prod)
+    }
+
+    @Test("S7: the old claim answer is dropped before the new backend name is saved")
+    func claimIsClearedBeforeBackendName() async throws {
+        harness.hasGrant.withLock { $0 = true }
+        await harness.server.script(.claim, .response(200, #"{"claimStatus":"approved"}"#))
+        await harness.client().activate()
+        let code = try #require(harness.stateStore.load()?.claim.code)
+
+        harness.secrets.failNextWrite(of: .backendName)
+        await harness.client(backend: .prod).activate()
+        #expect(harness.secrets.items[.backendName] == Data(BackendName.beta.rawValue.utf8))
+        #expect(harness.stateStore.load()?.claim == .init(code: code))
+        #expect(await harness.server.requests(.claim).count == 1)
+
+        await harness.client(backend: .prod).activate()
+        #expect(await harness.server.requests(.claim).map(\.backend) == [.beta, .prod])
+    }
+
     @Test("S7: nothing is claimed without a local grant")
     func s7NoGrant() async {
         _ = await harness.registeredClient()

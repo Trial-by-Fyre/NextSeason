@@ -298,8 +298,9 @@ actor BackendClient {
             if verified != stored {
                 // For example TestFlight replaced by the App Store build. A credential
                 // must never be sent to a different backend.
-                if stored != nil {
-                    try resetRegistration()
+                if stored != nil { try resetRegistration() }
+                // Checked separately: after deletion there is no stored backend.
+                if state.claim.backend != verified {
                     state.claim = .init(code: state.claim.code)
                 }
                 try secrets.write(Data(verified.rawValue.utf8), for: .backendName)
@@ -1047,6 +1048,7 @@ actor BackendClient {
 
         let code = state.claim.code ?? ComplimentaryClaimCode.random()
         state.claim.code = code
+        state.claim.backend = backend
         let outcome = await sendWithEvidenceRevision(
             .claim, "v1/entitlements/complimentary-claim"
         ) { revision in

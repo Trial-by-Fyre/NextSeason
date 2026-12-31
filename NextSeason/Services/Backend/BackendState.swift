@@ -61,6 +61,9 @@ nonisolated struct BackendState: Codable, Equatable, Sendable {
     struct ClaimSync: Codable, Equatable, Sendable {
         /// Reference the owner uses to recognize the claimant. Stable across retries.
         var code: String?
+        /// The backend the claim was last sent to. Its answer means nothing to
+        /// another one, and this survives deletion, unlike the stored backend name.
+        var backend: BackendName?
         /// The claim endpoint's last answer; nothing else reports it.
         var status: Status?
         /// Earliest time to send again. `nil` with a status means never.

@@ -321,6 +321,130 @@ struct BackendSyncTests {
         #expect(await claimCount(after: 30) == 1)
     }
 
+    /// Registers, gets the scripted claim answer, and deletes the server data.
+    private func claimThenDelete(status: Int, body: String) async {
+        harness.hasGrant.withLock { $0 = true }
+        await harness.server.script(.claim, .response(status, body))
+        let client = harness.client()
+        await client.activate()
+        #expect(await harness.server.requests(.claim).count == 1)
+        await client.requestDeletion()
+        #expect(await client.state.phase == .serverDeleted)
+    }
+
+    @Test(
+        "S7: after deletion, another backend is asked again with the same code",
+        arguments: [
+            (200, #"{"claimStatus":"approved"}"#), (403, #"{"error":"claim_revoked"}"#),
+            (409, #"{"error":"claim_rejected","retryAfter":259200}"#),
+        ])
+    func claimAnswerStaysWithItsBackend(status: Int, body: String) async {
+        await claimThenDelete(status: status, body: body)
+
+        // For example TestFlight replaced by the App Store build.
+        let switched = harness.client(backend: .prod)
+        await switched.activate()
+        await switched.registerAgain()
+        let claims = await harness.server.requests(.claim)
+        #expect(claims.map(\.backend) == [.beta, .prod])
+        #expect(Set(claims.compactMap { $0.json["claimCode"] as? String }).count == 1)
+    }
+
+    @Test(
+        "S7: after deletion, the same backend is not asked again about an answered claim",
+        arguments: [
+            (200, #"{"claimStatus":"approved"}"#), (403, #"{"error":"claim_revoked"}"#),
+            (409, #"{"error":"claim_rejected","retryAfter":259200}"#),
+        ])
+    func claimAnswerSurvivesDeletionOnSameBackend(status: Int, body: String) async {
+        await claimThenDelete(status: status, body: body)
+
+        let relaunched = harness.client()
+        await relaunched.activate()
+        await relaunched.registerAgain()
+        #expect(await relaunched.state.phase == .registered)
+        #expect(await harness.server.requests(.claim).count == 1)
+    }
+
+    @Test("S7: the same backend recovers an approved claim from the evidence sent again")
+    func approvedClaimIsRecoveredFromEvidence() async throws {
+        // Complimentary Plus only: there are no StoreKit transactions to send.
+        await claimThenDelete(status: 200, body: #"{"claimStatus":"approved"}"#)
+        await harness.server.clearRequests()
+
+        let relaunched = harness.client()
+        await relaunched.activate()
+        #expect(await harness.server.requests.isEmpty)
+        await relaunched.registerAgain()
+
+        // The server links an approved claim when evidence arrives, so this is enough.
+        let evidence = await harness.server.requests(.evidence)
+        #expect(evidence.count == 1)
+        let request = try #require(evidence.first)
+        #expect(request.backend == .beta)
+        #expect(request.json["appTransactionJWS"] as? String == "app")
+        #expect(request.json["complete"] as? Bool == true)
+        #expect((request.json["transactionJWS"] as? [String])?.isEmpty == true)
+        #expect(await relaunched.state.evidence.acknowledgedRevision != nil)
+        #expect(await harness.server.requests(.claim).isEmpty)
+    }
+
+    /// State as an earlier build saved it, without the claim's backend.
+    private func withoutClaimBackend(_ state: BackendState) throws -> BackendState {
+        var json = try #require(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? [String: Any])
+        var claim = try #require(json["claim"] as? [String: Any])
+        #expect(claim.removeValue(forKey: "backend") != nil)
+        json["claim"] = claim
+        return try JSONDecoder().decode(
+            BackendState.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    @Test(
+        "S7: a claim answer saved without its backend is kept while still registered",
+        arguments: [
+            (200, #"{"claimStatus":"approved"}"#), (403, #"{"error":"claim_revoked"}"#),
+        ])
+    func olderClaimStateStillRegistered(status: Int, body: String) async throws {
+        harness.hasGrant.withLock { $0 = true }
+        await harness.server.script(.claim, .response(status, body))
+        let client = harness.client()
+        await client.activate()
+        let answered = await client.state
+        harness.stateStore.save(try withoutClaimBackend(answered))
+
+        let updated = harness.client()
+        await updated.activate()
+        #expect(await updated.state.phase == .registered)
+        #expect(await updated.state.claim.status == answered.claim.status)
+        #expect(await harness.server.requests(.claim).count == 1)
+    }
+
+    @Test(
+        "S7: after deletion, a claim answer saved without its backend is asked for once more",
+        arguments: [BackendName.beta, .prod],
+        [
+            #"{"claimStatus":"approved"}"#, #"{"claimStatus":"rejected"}"#,
+            #"{"claimStatus":"revoked"}"#,
+        ])
+    func olderClaimStateAfterDeletion(backend: BackendName, body: String) async throws {
+        await claimThenDelete(status: 200, body: body)
+        let saved = try #require(harness.stateStore.load())
+        harness.stateStore.save(try withoutClaimBackend(saved))
+        await harness.server.script(.claim, .response(200, body))
+
+        let updated = harness.client(backend: backend)
+        await updated.activate()
+        await updated.registerAgain()
+        await updated.activate()
+        #expect(await updated.state.phase == .registered)
+        // Asked once with the same code; the answer then belongs to this backend.
+        let claims = await harness.server.requests(.claim)
+        #expect(claims.map(\.backend) == [.beta, backend])
+        #expect(Set(claims.compactMap { $0.json["claimCode"] as? String }).count == 1)
+        #expect(await updated.state.claim.backend == backend)
+    }
+
     @Test("S7: nothing is claimed without a local grant")
     func s7NoGrant() async {
         _ = await harness.registeredClient()

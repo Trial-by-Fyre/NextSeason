@@ -1,8 +1,17 @@
 # NextSeason V2 backend
 
-Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24 and the Phase 2 registration, entitlements and sync server from #25. The protocol is in #23 and the designs in #24 and #25.
+Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24 and the Phase 2 registration, entitlements and sync server from #25. The protocol is in #23, the Phase 1 design decisions in #24, and the Phase 2 design in [`Documentation/V2/phase2-design.md`](../Documentation/V2/phase2-design.md), with later decisions in #25.
 
-The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until #26/#27. Every route is off until the `registration_enabled` switch is turned on. Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Provider polling arrives in #26, and fan-out and APNs in #27.
+The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until #26/#27.
+
+New registrations are controlled by two separate switches, both off by default:
+
+- `registration_enabled` gates challenges, attested registration and upgrades (`/v1/challenges`, `/v1/installations`, `/v1/installations/current/upgrade`).
+- `provisional_enabled` gates provisional registration (`/v1/installations/provisional`). Turning it off also pauses monitoring for existing provisional installations.
+
+**To stop all new registrations, turn off both.** Neither switch turns off the rest of the API: installations that already have a credential can still sync and delete their data, and App Store notifications are still accepted.
+
+Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Provider polling arrives in #26, and fan-out and APNs in #27.
 
 ## Layout
 

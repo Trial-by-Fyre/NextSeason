@@ -144,7 +144,7 @@ describe("projection columns (§2.2)", () => {
 
   it("the migration sets both times for existing rows only (P3-111)", async () => {
     await reset();
-    await applyD1Migrations(env.DB, env.MAIN_MIGRATIONS.filter((m) => !m.name.startsWith("0007")));
+    await applyD1Migrations(env.DB, env.MAIN_MIGRATIONS.filter((m) => m.name < "0007"));
     const { installationId } = await seedInstallation();
     await seedAssociations(installationId, [1]);
     await db().prepare(`UPDATE installations SET country = 'US'`).run();
@@ -735,10 +735,10 @@ describe("provider Worker and what the app sees", () => {
     await setMaintenance(true);
     await go();
     await setMaintenance(false);
-    await setFlag("schema_version", "2");
+    await setFlag("schema_version", "3");
     await go();
     expect(tv.calls).toEqual([]);
-    await setFlag("schema_version", "3");
+    await setFlag("schema_version", "4");
     await go();
     expect(tv.details).toHaveLength(1);
     expect(await count(`SELECT provider_calls FROM usage_daily WHERE component = 'cron:tvmaze'`)).toBe(2);

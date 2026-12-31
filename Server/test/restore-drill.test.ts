@@ -159,6 +159,7 @@ class Drill {
     const { checkpointSelect } = await import("../scripts/restore/checkpoints.mjs");
     const canary = await db().prepare(`SELECT value FROM config WHERE key = 'restore_canary'`).first<{ value: string }>();
     const seq = await db().prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM events`).first<{ s: number }>();
+    await runSqlFile(db(), "step6-motn.sql");
     await runSqlFile(db(), "step6-main.sql", { checkpoints: checkpointSelect(cps.results) });
     await runSqlFile(journal(), "step6-journal.sql", { canary: canary!.value, events_seq: seq!.s, restore_id: restoreId });
     await runSqlFile(db(), "step7-main.sql");

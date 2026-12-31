@@ -9,6 +9,14 @@
 #   slot-reassign <subscription|complimentary> <entitlement-id> <from-installation> <to-installation>
 #   displacement-reset <subscription|complimentary> <entitlement-id>
 #   config-set <key> <value>
+#   quota-correct <period> <used>                    MotN off; the dashboard's figure
+#   motn-activate <period> <used> <record|no-record|first>   use motn-handover.sh
+#   motn-deactivate
+#   motn-limits <hard> <planned> <provisional>
+#   motn-show-match <show-id> <motn-id|imdb-id|auto>
+#   motn-season-match <show-id> <season|never|auto> <MotN's season title>
+#   motn-alias <country|*> <old-service> <new-service|*> <approve|reject>
+#   motn-freeze-confirm <country> <service>
 #   status <request-id>          read-only
 # Re-run with the same --request-id after a lost response: it is not applied twice.
 set -euo pipefail
@@ -68,6 +76,58 @@ case "$action" in
     [[ "$key" =~ ^[a-z_]{1,40}$ ]] || { echo "bad key" >&2; exit 2; }
     [[ "$value" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "bad value" >&2; exit 2; }
     subject="config:$key"; op=config_set; args_json="{\"value\":\"$value\"}" ;;
+  quota-correct|motn-activate|motn-deactivate|motn-limits)
+    subject="provider:motn"
+    number() { [[ "${1:-}" =~ ^[0-9]{1,6}$ ]] || { echo "not a number: ${1:-}" >&2; exit 2; }; }
+    period() { [[ "${1:-}" =~ ^[0-9]{4}-[0-9]{2}@[0-9]{1,2}$ ]] || { echo "bad period: ${1:-}" >&2; exit 2; }; }
+    case "$action" in
+      quota-correct)
+        period "${a[0]:-}"; number "${a[1]:-}"; op=quota_corrected
+        args_json="{\"periodKey\":\"${a[0]}\",\"used\":$((10#${a[1]}))}" ;;
+      motn-activate)
+        period "${a[0]:-}"; number "${a[1]:-}"; op=motn_activated
+        case "${a[2]:-}" in
+          first) extra='"first":true' ;;
+          restored) extra='"restored":true' ;;
+          no-record) extra='"record":null' ;;
+          *:*:*)
+            IFS=: read -r rp ru rv <<<"${a[2]}"; period "$rp"; number "$ru"; number "$rv"
+            extra="\"record\":{\"periodKey\":\"$rp\",\"used\":$((10#$ru)),\"provisional\":$((10#$rv))}" ;;
+          *) echo "give the handover record, no-record, first or restored" >&2; exit 2 ;;
+        esac
+        args_json="{\"periodKey\":\"${a[0]}\",\"used\":$((10#${a[1]})),$extra}" ;;
+      motn-deactivate) op=motn_deactivated ;;
+      motn-limits)
+        number "${a[0]:-}"; number "${a[1]:-}"; number "${a[2]:-}"; op=motn_limits
+        args_json="{\"hard\":$((10#${a[0]})),\"planning\":$((10#${a[1]})),\"provisional\":$((10#${a[2]}))}" ;;
+    esac ;;
+  motn-show-match|motn-season-match)
+    [[ "${a[0]:-}" =~ ^[0-9]{1,9}$ ]] || { echo "bad show id" >&2; exit 2; }
+    subject="show:${a[0]}"
+    if [[ "$action" == motn-show-match ]]; then
+      op=motn_show_matched
+      [[ "${a[1]:-}" =~ ^(tt[0-9]{5,12}|[0-9]{1,12}|auto)$ ]] || { echo "bad MotN or IMDb id" >&2; exit 2; }
+      [[ "${a[1]}" == auto ]] || args_json="{\"lookupId\":\"${a[1]}\"}"
+    else
+      op=motn_season_matched
+      [[ "${a[1]:-}" =~ ^([1-9][0-9]{0,5}|never|auto)$ && -n "${a[2]:-}" ]] || { echo "bad season or title" >&2; exit 2; }
+      # Plain ASCII without quotes, so the title is safe inside the SQL text.
+      args_json=$(node -e '
+        const [season, title] = process.argv.slice(1);
+        const json = JSON.stringify({ title, season: season === "auto" ? null : season === "never" ? 0 : Number(season) });
+        process.stdout.write(json.replace(/[\u0026\u0027{}\u007f-\uffff]/g, (c, i) => i === 0 || i === json.length - 1 ? c : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
+      ' "${a[1]}" "${a[2]}")
+    fi ;;
+  motn-alias|motn-freeze-confirm)
+    [[ "${a[0]:-}" =~ ^([A-Z]{2}|\*)$ && "${a[1]:-}" =~ ^[A-Za-z0-9_.+-]{1,80}$ ]] || { echo "bad country or service" >&2; exit 2; }
+    if [[ "$action" == motn-freeze-confirm ]]; then
+      op=motn_freeze_confirmed; subject="motn-freeze:${a[0]}:${a[1]}"
+    else
+      op=motn_alias_decided; subject="motn-alias:${a[0]}:${a[1]}"
+      [[ "${a[2]:-}" =~ ^([A-Za-z0-9_.+-]{1,80}|\*)$ ]] || { echo "bad new service" >&2; exit 2; }
+      case "${a[3]:-}" in approve) approved=1 ;; reject) approved=0 ;; *) echo "approve or reject" >&2; exit 2 ;; esac
+      args_json="{\"newService\":\"${a[2]}\",\"approved\":$approved}"
+    fi ;;
   *) echo "unknown action" >&2; exit 2 ;;
 esac
 
@@ -87,4 +147,5 @@ for _ in $(seq 1 30); do
   case "$state" in done|refused|failed) show "$out"; [[ "$state" == done ]]; exit $? ;; esac
   sleep 10
 done
-echo "Still $state after 5 minutes. Check later with: $0 $env_name status $request_id"
+echo "Still $state after 5 minutes. Check later with: $0 $env_name status $request_id" >&2
+exit 3

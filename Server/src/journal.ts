@@ -169,16 +169,17 @@ export async function journalFinish(
   details: Record<number, string> = {},
 ): Promise<boolean> {
   const seqs = Array.isArray(seq) ? seq : [seq];
-  const result = await journal
+  const finish = journal
     .prepare(
       `UPDATE journal SET outcome = ?1, resolved_at = ${NOW_MS},
               last_applied_at = CASE WHEN ?1 = 'committed' THEN ${NOW_MS} ELSE last_applied_at END,
               detail_json = COALESCE(json_extract(?4, '$."' || seq || '"'), detail_json)
         WHERE seq IN (SELECT value FROM json_each(?2)) AND outcome = 'pending' AND ${gate.replace("?", "?3")}`,
     )
-    .bind(outcome, JSON.stringify(seqs), journalFence, JSON.stringify(details))
-    .run();
-  return result.meta.changes > 0;
+    .bind(outcome, JSON.stringify(seqs), journalFence, JSON.stringify(details));
+  const withCheckpoint = Object.entries(details).filter(([, d]) => d.includes('"checkpoint"')).map(([s]) => Number(s));
+  const [result] = await journal.batch([finish, ...withCheckpoint.map((s) => checkpointFromDetail(journal, s))]);
+  return result!.meta.changes > 0;
 }
 
 /** The statement that records a committed operation in the main database. */
@@ -325,8 +326,10 @@ export async function resolvePending(
               WHERE seq = ?2 AND outcome = 'pending' AND ${gate.replace("?", "?3")}`,
           )
           .bind(outcome, row.seq, flags.journalFence, committedAt, detail);
-    const result = await statement.run();
-    if (result.meta.changes > 0) tally[outcome]++;
+    const [result] = await journal.batch([
+      statement, ...(outcome === "committed" && detail?.includes('"checkpoint"') ? [checkpointFromDetail(journal, row.seq)] : []),
+    ]);
+    if (result!.meta.changes > 0) tally[outcome]++;
   }
   return tally;
 }
@@ -400,10 +403,13 @@ export interface QuotaCheckpoint {
   hardLimit: number;
   planningLimit: number;
   provisionalLimit: number;
+  correctionEpoch?: number;
+  providerUsedSeen?: number;
 }
 
-/** Quota checkpoint written before a provider call (design §2.5, F3). Both
- *  high-water marks only ever rise. */
+/** Quota checkpoint written before a provider call (design §2.5, F3). All
+ *  high-water marks only ever rise, and only within the same correction epoch:
+ *  after an owner's correction the databases must agree first (#26 §4.7). */
 export async function checkpointQuota(
   journal: D1Database,
   journalFence: string,
@@ -412,16 +418,40 @@ export async function checkpointQuota(
   const result = await journal
     .prepare(
       `INSERT INTO quota_checkpoints (provider, period_key, used_high_water, provisional_high_water,
-         hard_limit, planning_limit, provisional_limit, at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ${NOW_MS} WHERE ${gate.replace("?", "?8")}
+         hard_limit, planning_limit, provisional_limit, at, correction_epoch, provider_used_seen)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ${NOW_MS}, ?9, ?10 WHERE ${gate.replace("?", "?8")}
        ON CONFLICT (provider, period_key) DO UPDATE SET
          used_high_water = MAX(used_high_water, excluded.used_high_water),
          provisional_high_water = MAX(provisional_high_water, excluded.provisional_high_water),
          hard_limit = excluded.hard_limit, planning_limit = excluded.planning_limit,
-         provisional_limit = excluded.provisional_limit, at = excluded.at`,
+         provisional_limit = excluded.provisional_limit, at = excluded.at,
+         provider_used_seen = MAX(provider_used_seen, excluded.provider_used_seen)
+         WHERE quota_checkpoints.correction_epoch = excluded.correction_epoch`,
     )
     .bind(cp.provider, cp.periodKey, cp.usedHighWater, cp.provisionalHighWater,
-      cp.hardLimit, cp.planningLimit, cp.provisionalLimit, journalFence)
+      cp.hardLimit, cp.planningLimit, cp.provisionalLimit, journalFence, cp.correctionEpoch ?? 0, cp.providerUsedSeen ?? 0)
     .run();
   return result.meta.changes > 0;
+}
+
+/**
+ * An owner's quota correction or handover puts its result in the operation's
+ * detail as `checkpoint` (#26 §4.7). It is written in the same journal batch that
+ * marks the operation committed, by the operation itself or by the resolver. It
+ * may be lower than the old checkpoint, because its epoch is newer.
+ */
+function checkpointFromDetail(journal: D1Database, seq: number): D1PreparedStatement {
+  const field = (name: string) => `json_extract(detail_json, '$.checkpoint.${name}')`;
+  return journal.prepare(
+    `INSERT INTO quota_checkpoints (provider, period_key, used_high_water, provisional_high_water, hard_limit, planning_limit,
+       provisional_limit, at, correction_epoch, provider_used_seen)
+     SELECT ${field("provider")}, ${field("periodKey")}, ${field("used")}, ${field("provisional")}, ${field("hard")}, ${field("planning")},
+            ${field("provisionalLimit")}, ${NOW_MS}, ${field("epoch")}, ${field("seen")}
+       FROM journal WHERE seq = ?1 AND outcome = 'committed' AND ${field("provider")} IS NOT NULL
+     ON CONFLICT (provider, period_key) DO UPDATE SET
+       used_high_water = excluded.used_high_water, provisional_high_water = excluded.provisional_high_water,
+       hard_limit = excluded.hard_limit, planning_limit = excluded.planning_limit, provisional_limit = excluded.provisional_limit,
+       at = excluded.at, correction_epoch = excluded.correction_epoch, provider_used_seen = excluded.provider_used_seen
+       WHERE excluded.correction_epoch > quota_checkpoints.correction_epoch`,
+  ).bind(seq);
 }

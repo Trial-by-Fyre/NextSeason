@@ -9,6 +9,7 @@
 
 import { NOW_MS } from "../db/sql";
 import { mergeStatements, type FactSet } from "../entitlements/facts";
+import { MOTN_ACTIONS } from "../motn/actions";
 import { selfRecord } from "./self-record";
 import {
   bumpProjection, deleteInstallationRows, displaceLinks, monitoringOff, RANDOM_TOKEN,
@@ -233,6 +234,15 @@ export const CATALOG: Record<string, ActionDef> = {
         ).bind(c.opId, key, value),
         ...selfRecord(c.db, c.where, c.subject, c.opId),
       ];
+      if (key === "motn_enabled" && value === "1") {
+        // Switching on is how the owner clears a stop (#26 §4.6).
+        out.push(c.db.prepare(
+          `UPDATE provider_state SET stopped_reason = NULL, stopped_at = NULL, bad_headers = 0, resumed_at = ${NOW_MS}
+            WHERE provider = 'motn' AND ${c.where}`,
+        ), c.db.prepare(
+          `UPDATE alerts SET state = 'resolved', resolved_at = ${NOW_MS} WHERE state = 'open' AND key GLOB 'motn_stopped:*' AND ${c.where}`,
+        ));
+      }
       if (key === "provisional_enabled") {
         out.push(bumpProjection(c.db, c.where, `SELECT id FROM installations WHERE status = 'provisional'`));
       }
@@ -376,6 +386,7 @@ export const CATALOG: Record<string, ActionDef> = {
     ],
     missingRow: () => [], // the merge upserts the fact rows
   },
+  ...MOTN_ACTIONS,
 };
 
 function displaceLinksIf(c: EffectContext, id: string, condition: string, gen: number): D1PreparedStatement[] {

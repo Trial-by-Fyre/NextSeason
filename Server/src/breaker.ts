@@ -43,6 +43,8 @@ export class Breaker {
     return this.state.open_until === null || now >= this.state.open_until;
   }
 
+  /** The last call was answered, so a failure now may be about one show only. */
+  get clean(): boolean { return this.state.failures === 0; }
   get openUntil(): number | null { return this.state.open_until; }
 
   async success(): Promise<void> {

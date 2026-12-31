@@ -23,7 +23,9 @@
 #   5                          new epoch, fence and epoch mirror (also the abort path from 1);
 #                              after a restore also: subscription refresh, no-downgrade
 #                              window, re-projection, and a config check against the journal
-#   6                          quota from checkpoints; reset restore-detection marks
+#   6                          quota from checkpoints; reset restore-detection marks. After a
+#                              restore, MotN stays off until the owner confirms its usage
+#                              with scripts/ops/motn-handover.sh restored
 #   7                          requeue in-flight outbox rows, resume queues, maintenance off
 #   review <op-id> <applied|not_applied>
 #                              record the owner's review of an 'uncertain' journal row
@@ -174,9 +176,19 @@ case "$step" in
     ;;
   6)
     require_step 5
-    cps=$(d1 "$journal" "SELECT provider, period_key, used_high_water, provisional_high_water, hard_limit, planning_limit, provisional_limit FROM quota_checkpoints")
+    cps=$(d1 "$journal" "SELECT provider, period_key, used_high_water, provisional_high_water, hard_limit, planning_limit, provisional_limit, correction_epoch, provider_used_seen FROM quota_checkpoints")
     checkpoints=$(node "$here/checkpoints.mjs" "$cps")
     [[ -n "$checkpoints" ]] || refuse "could not build the checkpoint query" "$cps"
+    # Skipped only on the abort path, where nothing was restored.
+    out=$(d1 "$journal" "$(cat "$here/sql/check-step.sql")")
+    if [[ -n "$(field "$out" runbook_bookmark)" ]]; then
+      out=$(d1 "$main" "$(render step6-motn.sql)"); waits=$(field "$out" motn_waits)
+      [[ "$waits" =~ ^[01]$ ]] || refuse "could not hold MotN" "$out"
+      if [[ "$waits" == 1 ]]; then
+        echo "MotN stays off. After step 7, check its dashboard, then run:"
+        echo "  scripts/ops/motn-handover.sh restored $env_name <used on the dashboard>"
+      fi
+    fi
     out=$(d1 "$main" "$(render step6-main.sql checkpoints="$checkpoints")")
     seq=$(field "$out" events_seq)
     canary=$(node -e 'const o = JSON.parse(process.argv[1]); process.stdout.write(String(o[o.length - 2]?.results?.[0]?.canary ?? ""))' "$out")

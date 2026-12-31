@@ -5,7 +5,7 @@ import { guardedBatch, type WriteContext } from "./db/guarded";
 import { NOW_MS } from "./db/sql";
 
 /** An installation that monitors at query time. `i` is the installations row. */
-const LIVE = `(i.status = 'active' OR (i.status = 'provisional' AND i.provisional_expires_at > ${NOW_MS}
+export const LIVE = `(i.status = 'active' OR (i.status = 'provisional' AND i.provisional_expires_at > ${NOW_MS}
   AND (SELECT value FROM config WHERE key = 'provisional_enabled') = '1'))`;
 
 /** Valid or new shows somebody monitors, and invalid ones somebody would
@@ -15,6 +15,11 @@ export const wantedSql = (showId: string) => `EXISTS (
     JOIN installations i ON i.id = a.installation_id
    WHERE s.id = ${showId} AND s.admitted_at IS NOT NULL AND ${LIVE}
      AND (a.effective_monitoring = 1 OR s.validation = 'invalid'))`;
+
+/** An attested installation monitors the show, so its lookups aren't provisional. */
+export const normalSql = (showId: string) => `EXISTS (
+  SELECT 1 FROM watchlist_associations a JOIN installations i ON i.id = a.installation_id
+   WHERE a.show_id = ${showId} AND a.effective_monitoring = 1 AND i.status = 'active')`;
 
 /** A random ID in the UUID shape sqlId() accepts, one per row. */
 const ROW_UUID = `lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-' || hex(randomblob(2)) || '-' ||

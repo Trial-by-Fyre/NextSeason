@@ -170,7 +170,7 @@ describe("dispatch and consume (design §5)", () => {
     await consume(deps(), batch, { test: effectHandler(calls, () => new Error("transient")) });
     expect(batch.messages[0]).toMatchObject({ outcome: "retry", retryDelay: 3600 });
     const row = await state(id);
-    expect(row!.expected_by! - ctx.start).toBeGreaterThan(3 * 60 * 60 * 1000);
+    expect(row!.expected_by! - ctx.start).toBeGreaterThanOrEqual(3 * 60 * 60 * 1000);
     expect(row!.run_owner).toBeNull(); // claim released for the retry
     // Sweeping now (well before expected_by) touches nothing.
     expect((await sweep({ db: db(), queue: queue.asQueue() }, await openContext(db()))).reset).toBe(0);

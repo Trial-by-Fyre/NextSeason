@@ -185,6 +185,23 @@ export async function fetchFirstEpisode(fetcher: Fetcher, id: number, season: nu
   return { ok: true, value: date === null ? null : { date, at: parseTime(e) } };
 }
 
+export interface Episode { season: number; number: number | null; name: string; airdate: string | null }
+
+/** Every regular episode, to match MotN's seasons with (#26 §4.2). */
+export async function fetchEpisodes(fetcher: Fetcher, id: number): Promise<Result<Episode[]>> {
+  const raw = await getJson(fetcher, `/shows/${id}/episodes`, INDEX_LIMIT);
+  if (!raw.ok) return raw;
+  if (!Array.isArray(raw.value)) return incomplete;
+  const episodes: Episode[] = [];
+  for (const e of raw.value as unknown[]) {
+    if (!isObject(e) || !Number.isSafeInteger(e.season)) return incomplete;
+    const airdate = parseDate(e.airdate);
+    if (airdate === undefined) return incomplete;
+    episodes.push({ season: e.season as number, number: integerOrNull(e.number), name: typeof e.name === "string" ? e.name : "", airdate });
+  }
+  return { ok: true, value: episodes };
+}
+
 /** Show ID → last update, in Unix seconds. */
 export async function fetchIndex(fetcher: Fetcher, period: IndexPeriod): Promise<Result<Map<number, number>>> {
   const raw = await getJson(fetcher, period === "all" ? "/updates/shows" : `/updates/shows?since=${period}`, INDEX_LIMIT);

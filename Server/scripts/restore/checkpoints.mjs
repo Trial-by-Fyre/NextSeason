@@ -1,29 +1,26 @@
 // @ts-check
 // Runbook step 6 helper: turns the journal's quota_checkpoints rows (wrangler
 // --json output) into the SELECT that step6-main.sql reads. Shared with the
-// tests so the script and the drill can't drift apart.
+// tests so the script and the drill can't drift apart. The rows travel as one JSON
+// value: D1 allows only a few terms in a compound SELECT.
 
 /** @param {Array<Record<string, unknown>>} rows */
 export function checkpointSelect(rows) {
   const text = (/** @type {unknown} */ s) => {
     const v = String(s);
     if (!/^[A-Za-z0-9@_.:-]{1,64}$/.test(v)) throw new Error(`unexpected checkpoint key: ${v}`);
-    return `'${v}'`;
+    return v;
   };
   const num = (/** @type {unknown} */ v) => {
     const x = Number(v);
     if (!Number.isInteger(x) || x < 0) throw new Error(`unexpected checkpoint number: ${v}`);
     return x;
   };
-  const selects = rows.map((r) =>
-    `SELECT ${text(r.provider)} AS provider, ${text(r.period_key)} AS period_key, ` +
-    `${num(r.used_high_water)} AS used_high_water, ${num(r.provisional_high_water)} AS provisional_high_water, ` +
-    `${num(r.hard_limit)} AS hard_limit, ${num(r.planning_limit)} AS planning_limit, ` +
-    `${num(r.provisional_limit)} AS provisional_limit`);
-  return selects.length
-    ? selects.join(" UNION ALL ")
-    : "SELECT NULL AS provider, NULL AS period_key, NULL AS used_high_water, NULL AS provisional_high_water, " +
-      "NULL AS hard_limit, NULL AS planning_limit, NULL AS provisional_limit WHERE 0";
+  const keys = ["provider", "period_key", "used_high_water", "provisional_high_water", "hard_limit", "planning_limit",
+    "provisional_limit", "correction_epoch", "provider_used_seen"];
+  const values = rows.map((r) => keys.map((k, i) =>
+    i < 2 ? text(r[k]) : num(k === "correction_epoch" || k === "provider_used_seen" ? r[k] ?? 0 : r[k])));
+  return `SELECT ${keys.map((k, i) => `json_extract(value, '$[${i}]') AS ${k}`).join(", ")} FROM json_each('${JSON.stringify(values)}')`;
 }
 
 // CLI: node checkpoints.mjs '<wrangler --json output>'

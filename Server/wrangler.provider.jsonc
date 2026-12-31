@@ -1,8 +1,9 @@
 // The provider Worker (#26 §2.3), one per backend. It has no public address,
-// only a cron trigger, and uses the same databases as the public Worker, so its
+// only cron triggers, and uses the same databases as the public Worker, so its
 // database IDs must match wrangler.jsonc. It has its own CPU limit: reading
 // provider data needs far more than the public Worker's 300 ms. Deploy both
-// together. The limit is provisional until the hosted run.
+// together. The limit is provisional until the hosted run. The secret MOTN_API_KEY
+// exists on one backend only and is set with scripts/ops/motn-handover.sh.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "nextseason-dev-provider",
@@ -14,7 +15,7 @@
   "preview_urls": false,
   "observability": { "enabled": true, "traces": { "enabled": true } },
   "vars": { "BACKEND": "dev" },
-  "triggers": { "crons": ["*/2 * * * *"] },
+  "triggers": { "crons": ["*/2 * * * *", "*/15 * * * *"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "nextseason-dev-main",
       "database_id": "00000000-0000-4000-8000-000000000241",
@@ -27,7 +28,7 @@
     "beta": {
       "name": "nextseason-beta-provider",
       "vars": { "BACKEND": "beta" },
-      "triggers": { "crons": ["*/2 * * * *"] },
+      "triggers": { "crons": ["*/2 * * * *", "*/15 * * * *"] },
       "d1_databases": [
         { "binding": "DB", "database_name": "nextseason-beta-main",
           "database_id": "00000000-0000-4000-8000-000000000243",
@@ -40,7 +41,7 @@
     "prod": {
       "name": "nextseason-prod-provider",
       "vars": { "BACKEND": "prod" },
-      "triggers": { "crons": ["*/2 * * * *"] },
+      "triggers": { "crons": ["*/2 * * * *", "*/15 * * * *"] },
       "d1_databases": [
         { "binding": "DB", "database_name": "nextseason-prod-main",
           "database_id": "00000000-0000-4000-8000-000000000245",

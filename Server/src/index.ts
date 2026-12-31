@@ -96,6 +96,7 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
         await outboxHealth(env.DB, ctx, { dispatchEnabled: flags.dispatchEnabled, maintenance: false });
         await watchdog(env.DB, ctx, {
           maintenance: false, dispatchEnabled: flags.dispatchEnabled, tvmazeEnabled: flags.tvmazeEnabled,
+          motnEnabled: flags.motnEnabled,
         });
         await runStatusJob(env, services, ctx, flags);
         // A history recovery window in progress resumes every 5 minutes (F13).

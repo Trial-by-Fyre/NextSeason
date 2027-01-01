@@ -2,7 +2,7 @@
 // kind, however many installations want it, so provider work is independent
 // of client request volume.
 
-import { guardedBatch, readAll, type BatchOutcome, type WriteContext } from "./db/guarded";
+import { guardedBatch, readAll, type BatchOutcome, type Guard, type WriteContext } from "./db/guarded";
 import { NOW_MS, newId, sqlId } from "./db/sql";
 
 export const WORK_LEASE_MS = 5 * 60 * 1000;
@@ -29,19 +29,25 @@ export async function requestWork(
   ctx: WriteContext,
   request: { kind: string; showId: number; scope?: string; dueAt: number; priority?: number },
 ): Promise<BatchOutcome> {
-  return guardedBatch(db, ctx, (g) => [
-    db.prepare(
-      `INSERT INTO work_items (id, kind, show_id, scope, due_at, priority, state, created_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'idle', ${NOW_MS} WHERE ${g.where}
-       ON CONFLICT (kind, show_id, scope) DO UPDATE SET
-         due_at = CASE WHEN work_items.state = 'leased' THEN work_items.due_at
-                       ELSE MAX(MIN(work_items.due_at, excluded.due_at), COALESCE(work_items.backoff_until, 0)) END,
-         requested_due_at = CASE WHEN work_items.state = 'leased'
-                       THEN MIN(COALESCE(work_items.requested_due_at, excluded.due_at), excluded.due_at)
-                       ELSE work_items.requested_due_at END,
-         priority = MAX(work_items.priority, excluded.priority)`,
-    ).bind(newId(), request.kind, request.showId, request.scope ?? "", request.dueAt, request.priority ?? 0),
-  ]);
+  return guardedBatch(db, ctx, (g) => [workRequest(db, g, { ...request, showIds: [request.showId] })]);
+}
+
+/** The same for several shows, as a statement for a guarded batch. */
+export function workRequest(
+  db: D1Database, g: Guard,
+  request: { kind: string; showIds: number[]; scope?: string; dueAt: number; priority?: number },
+): D1PreparedStatement {
+  return db.prepare(
+    `INSERT INTO work_items (id, kind, show_id, scope, due_at, priority, state, created_at)
+     SELECT json_extract(value, '$[0]'), ?1, json_extract(value, '$[1]'), ?3, ?4, ?5, 'idle', ${NOW_MS} FROM json_each(?2) WHERE ${g.where}
+     ON CONFLICT (kind, show_id, scope) DO UPDATE SET
+       due_at = CASE WHEN work_items.state = 'leased' THEN work_items.due_at
+                     ELSE MAX(MIN(work_items.due_at, excluded.due_at), COALESCE(work_items.backoff_until, 0)) END,
+       requested_due_at = CASE WHEN work_items.state = 'leased'
+                     THEN MIN(COALESCE(work_items.requested_due_at, excluded.due_at), excluded.due_at)
+                     ELSE work_items.requested_due_at END,
+       priority = MAX(work_items.priority, excluded.priority)`,
+  ).bind(request.kind, JSON.stringify(request.showIds.map((id) => [newId(), id])), request.scope ?? "", request.dueAt, request.priority ?? 0);
 }
 
 /** Leases due items (and parked items due for their daily retry). */

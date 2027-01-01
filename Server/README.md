@@ -40,6 +40,16 @@ Alerts are sent by a third Worker per backend, `src/push.ts` with `wrangler.push
 - **After a database restore** the runbook's step 7 records the time. News from before it stays in the app; alerts for premieres still ahead are sent, even if that repeats one.
 - `scripts/ops/push-report.sh` shows results, waiting times and the state of the safeguards.
 
+## Catching up at launch
+
+`POST /v1/reconcile` sends the app what it missed and the current state of its shows. It works with push off and changes no delivery. The app keeps its own position for each show, in two streams: season events (`after`) and availability events in its country (`availabilityAfter`).
+
+- A stream without a cursor gets the current state and no old events. The same happens after a restore, when the answer has another `epoch` and `cursorReset`: the app then drops all its cursors, also those of shows it hasn't asked about yet.
+- An answer holds at most 500 events, 50 states and 1 MB. Shows that no longer fit are `deferred`, shows synced a moment ago are `pending`, and `more` means that a show has another page. The app passes the first answer's `upTo` along, so news that arrives meanwhile can't keep it going.
+- State has a `stateVersion`, which the app returns. If the server's differs, the state is sent again, because a provider's first answer, some corrections and the age of the data change it without an event.
+- State says how old it is. Seasons are fresh when they were checked in the last 48 hours and since the show's monitoring began; otherwise a check is brought forward. Availability is `known`, `unknown` or `off`, and a season that isn't listed is unknown, not unavailable. The same goes for what a `truncated` list leaves out.
+- Fresh state carries a `stateAck`. Only when the app returns it does the server stop sending the state of a show that had been paused or outside the plan.
+
 ## Layout
 
 | Path | Contents |
@@ -53,7 +63,7 @@ Alerts are sent by a third Worker per backend, `src/push.ts` with `wrangler.push
 | `src/ops.ts`, `src/retention.ts`, `src/log.ts` | Heartbeats, alerts, usage metering, retention purge, redacting logger |
 | `src/http`, `src/identity` | Request pipeline, authentication, registration, rotation, deletion, contact tracking |
 | `src/entitlements` | StoreKit verification, App Store Server API, facts merge, effective plan, link admission, notifications, status job |
-| `src/watchlist.ts`, `src/apns-token.ts`, `src/projection.ts`, `src/admission.ts`, `src/current.ts` | Watchlist snapshots, tokens, monitoring projection, show admission, current state |
+| `src/watchlist.ts`, `src/apns-token.ts`, `src/projection.ts`, `src/admission.ts`, `src/current.ts`, `src/reconcile.ts` | Watchlist snapshots, tokens, monitoring projection, show admission, current state, catching up at launch |
 | `src/security` | The security-operation catalog (live, owner requests and replay share it), the replay job and owner requests |
 | `src/provider.ts`, `src/tvmaze` | The provider Worker: TVMaze client, season rules, event classification and the runner |
 | `src/motn` | MotN: reading large replies (`frame`, `client`), season matching (`match`), availability rules (`classify`), pacing (`plan`, `quota`), the runner (`run`) and owner actions (`actions`) |

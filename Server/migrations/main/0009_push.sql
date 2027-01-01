@@ -142,6 +142,11 @@ ALTER TABLE installations ADD COLUMN readiness_retry_at INTEGER;
 CREATE INDEX installations_readiness ON installations (readiness_push_due_at) WHERE readiness_push_due_at IS NOT NULL;
 ALTER TABLE motn_services ADD COLUMN name TEXT;
 
+-- Catching up (§8) reads one page of one stream: a show's seasons (country NULL)
+-- or its offers in one country. Replaces the index without the country.
+DROP INDEX events_show;
+CREATE INDEX events_stream ON events (show_id, country, seq);
+
 INSERT INTO config (key, value) VALUES
   ('push_enabled_since', '0'),            -- set by the switch only
   ('push_restored_at', '0'),              -- set by the restore runbook only

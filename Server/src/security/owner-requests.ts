@@ -10,6 +10,7 @@ import { NOW_MS } from "../db/sql";
 import type { Env } from "../env";
 import { readJournalFlagsUncached, runJournaled } from "../journal";
 import { log } from "../log";
+import { buildMotnPayload, MOTN_ACTIONS, motnConfigRefusal, NEEDS_DETAIL } from "../motn/actions";
 import { CONFIG_KEYS, effectStatements, type Payload } from "./catalog";
 
 const CLAIM_MS = 5 * 60 * 1000;
@@ -17,6 +18,7 @@ const CLAIM_MS = 5 * 60 * 1000;
 export const OWNER_ACTIONS = new Set([
   "suspended", "unsuspended", "reset", "rotation_required", "complimentary_approved", "complimentary_rejected",
   "complimentary_revoked", "slot_reassigned", "displacement_reset", "config_set", "purged",
+  ...Object.keys(MOTN_ACTIONS),
 ]);
 
 interface RequestRow {
@@ -46,6 +48,7 @@ async function buildPayload(env: Env, ctx: WriteContext, r: RequestRow): Promise
   };
   if (!(await fenceOk())) return { ok: false, reason: "fenced" };
   if (r.review_of_seq !== null) return { ok: true, payload: args }; // review: the original payload
+  if (r.action in MOTN_ACTIONS) return buildMotnPayload(env, r.subject, r.action, args);
   if (kind === "inst") {
     if (!UUID.test(id)) return { ok: false, reason: "bad_subject" };
     const inst = await db.prepare(
@@ -102,10 +105,21 @@ async function buildPayload(env: Env, ctx: WriteContext, r: RequestRow): Promise
   if (kind === "config" && r.action === "config_set") {
     const value = args.value;
     if (!CONFIG_KEYS.has(id) || typeof value !== "string") return { ok: false, reason: "bad_config" };
+    const refusal = await motnConfigRefusal(env, id, value);
+    if (refusal) return { ok: false, reason: refusal };
     const prev = await db.prepare(`SELECT value FROM config WHERE key = ?`).bind(id).first<{ value: string }>();
     return { ok: true, payload: { key: id, value, previous: prev?.value ?? null } };
   }
   return { ok: false, reason: "unsupported" };
+}
+
+/** These effects check their conditions again inside the transaction. Without a
+ *  recorded result, the state had changed since the request was built. */
+async function changedNothing(journal: D1Database, r: RequestRow): Promise<boolean> {
+  if (!NEEDS_DETAIL.has(r.action)) return false;
+  const row = await journal.prepare(`SELECT detail_json FROM journal WHERE op_id = ? AND outcome = 'committed'`)
+    .bind(r.op_id).first<{ detail_json: string | null }>();
+  return row !== null && row.detail_json === null;
 }
 
 export interface OwnerJobOptions {
@@ -153,7 +167,10 @@ export async function runOwnerRequests(env: Env, options: OwnerJobOptions = {}):
     const prior = await journal.prepare(`SELECT outcome, seq FROM journal WHERE op_id = ?`).bind(r.op_id)
       .first<{ outcome: string; seq: number }>();
     if (prior) {
-      if (prior.outcome === "committed") { await finish(r, "done", { opId: r.op_id, seq: prior.seq }); count("done"); }
+      if (prior.outcome === "committed" && (await changedNothing(journal, r))) {
+        await finish(r, "refused", { reason: "state_changed" });
+        count("refused");
+      } else if (prior.outcome === "committed") { await finish(r, "done", { opId: r.op_id, seq: prior.seq }); count("done"); }
       else if (prior.outcome === "failed") { await finish(r, "failed", { opId: r.op_id, reason: "batch_failed" }); count("failed"); }
       else { await finish(r, "requested", { reason: "pending" }); count("waiting"); }
       continue;
@@ -176,7 +193,10 @@ export async function runOwnerRequests(env: Env, options: OwnerJobOptions = {}):
       opIds: [r.op_id],
       ...(r.review_of_seq !== null ? { notAfter: { subject: r.subject, seq: r.review_of_seq } } : {}),
     });
-    if (outcome.ok) {
+    if (outcome.ok && (await changedNothing(journal, r))) {
+      await finish(r, "refused", { reason: "state_changed" });
+      count("refused");
+    } else if (outcome.ok) {
       await finish(r, "done", { opId: r.op_id });
       count("done");
     } else if (outcome.reason === "subject_busy") {

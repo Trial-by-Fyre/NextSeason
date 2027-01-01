@@ -1,6 +1,6 @@
 # NextSeason V2 backend
 
-Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24 and the Phase 2 registration, entitlements and sync server from #25. The protocol is in #23. The full designs are [Phase 1](../Documentation/V2/phase1-design.md) and [Phase 2](../Documentation/V2/phase2-design.md), with later decisions in #24 and #25.
+Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24, the Phase 2 registration, entitlements and sync server from #25, and the Phase 3 TV data providers from #26. The protocol is in #23. The full designs are [Phase 1](../Documentation/V2/phase1-design.md), [Phase 2](../Documentation/V2/phase2-design.md) and [Phase 3](../Documentation/V2/phase3-design.md), with later decisions in #24, #25 and #26.
 
 The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until #26/#27.
 
@@ -11,7 +11,21 @@ New registrations are controlled by two separate switches, both off by default:
 
 **To stop all new registrations, turn off both.** Neither switch turns off the rest of the API: installations that already have a credential can still sync and delete their data, and App Store notifications are still accepted.
 
-Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Provider polling arrives in #26, and fan-out and APNs in #27.
+Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Fan-out and APNs arrive in #27; until then, fan-out rows complete without deliveries.
+
+## Provider Worker
+
+Provider polling (#26) runs in a second Worker per backend, `src/provider.ts` with `wrangler.provider.jsonc`. It has no public address and its own CPU limit, so slow or failing provider work can't affect the API or dispatch. It uses the same databases, so the database IDs in both files must match, and both Workers are deployed together. `tvmaze_enabled` and `motn_enabled` are off by default. The restore runbook covers it: it reads the maintenance flag before every run, and its writes are fenced like all others. MotN needs one extra step after a restore (below).
+
+### MotN (streaming availability)
+
+The free plan is one account with 1,000 units a month, so **only one backend holds the key at a time**. The key is the secret `MOTN_API_KEY` of the provider Worker; never save it anywhere else. Before the first activation, set `motn_cycle_anchor_day` to the day of the month on which the dashboard shows the reset (UTC).
+
+- `scripts/ops/motn-handover.sh` switches MotN on for the first time and moves it between backends. A move resets the key on MotN's dashboard, and the script checks that the old one is refused.
+- Every call is reserved, journaled and charged before its reply is read. MotN's own count can raise ours, never lower it. Only the owner action `quota-correct` lowers it. If MotN's count can't be saved, no further call is made until it is.
+- Calls stop, with a critical alert, if the key is refused, the plan is smaller than expected, or the reset date doesn't match. A period's first call goes alone until its reply confirms the reset date.
+- **After a database restore MotN stays off** (alert `motn_waits_after_restore`), because the restored database may not know MotN's latest count or that calls were stopped. After runbook step 7, check the plan, the reset date and the usage on MotN's dashboard, then run `scripts/ops/motn-handover.sh restored <backend> <used>`.
+- Matches MotN gets wrong, renamed services and mass losses are settled with `security-op.sh` (`motn-show-match`, `motn-season-match`, `motn-alias`, `motn-freeze-confirm`). The alert's key names what to decide.
 
 ## Layout
 
@@ -28,9 +42,13 @@ Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal
 | `src/entitlements` | StoreKit verification, App Store Server API, facts merge, effective plan, link admission, notifications, status job |
 | `src/watchlist.ts`, `src/apns-token.ts`, `src/projection.ts`, `src/admission.ts`, `src/current.ts` | Watchlist snapshots, tokens, monitoring projection, show admission, current state |
 | `src/security` | The security-operation catalog (live, owner requests and replay share it), the replay job and owner requests |
+| `src/provider.ts`, `src/tvmaze` | The provider Worker: TVMaze client, season rules, event classification and the runner |
+| `src/motn` | MotN: reading large replies (`frame`, `client`), season matching (`match`), availability rules (`classify`), pacing (`plan`, `quota`), the runner (`run`) and owner actions (`actions`) |
+| `src/demand.ts`, `src/breaker.ts` | Which shows need watching; one runner per provider and its outage breaker |
 | `src/lifecycle.ts` | Provisional expiry, orphan purge, Phase 2 retention |
 | `scripts/restore` | Owner-run restore runbook. The tests execute the same SQL files. |
 | `scripts/ops/security-op.sh` | Owner security operations (suspend, reset, claims, `config-set`, …), executed by the Worker as journaled owner requests |
+| `scripts/ops/motn-handover.sh`, `scripts/ops/provider-report.sh` | Moves the MotN account between backends; read-only figures about provider monitoring |
 | `scripts/ops/replay-outbox.sh` | Owner-run replay of dead or parked outbox rows |
 
 ## Tests
@@ -56,4 +74,4 @@ Fault scenarios in the tests are deterministic interleavings within one process:
 - Queue messages and cross-database references use random UUIDs. Token versions are random 128-bit values, compared only for equality.
 - Never log credentials, tokens, JWS, receipts or Watchlists. Use `log()` from `src/log.ts`.
 - Secrets (Wrangler secrets, never committed): `NOTIFICATION_PATH`, `APPLE_API_ISSUER_ID`, `APPLE_API_KEY_ID`, `APPLE_API_PRIVATE_KEY`, and on `dev` only `STOREKIT_TEST_ROOT_B64`. `TEAM_ID` (JTVUXCB28U, owner-confirmed) is set per backend in `wrangler.jsonc`.
-- Database IDs in `wrangler.jsonc` are placeholders. Creating resources, applying remote migrations, deploying and running the scripts in `scripts/` all change hosted state and need the owner's explicit approval.
+- Database IDs in `wrangler.jsonc` and `wrangler.provider.jsonc` are placeholders. Creating resources, applying remote migrations, deploying and running the scripts in `scripts/` all change hosted state and need the owner's explicit approval.

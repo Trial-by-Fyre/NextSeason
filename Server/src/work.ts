@@ -15,6 +15,10 @@ export interface WorkItem {
   show_id: number;
   scope: string;
   attempts: number;
+  /** Why the item is due, and what an index hint promised (#26). */
+  reason: string | null;
+  wanted_version: number | null;
+  wanted_tries: number;
 }
 
 /** Coalescing upsert: only ever moves due_at earlier and priority higher, but
@@ -46,30 +50,37 @@ export async function claimWork(
   ctx: WriteContext,
   kind: string,
   limit: number,
+  /** showId: only that show's item, unless it is leased, parked or backing off. */
+  options: { reserve?: boolean; showId?: number; evenIfNotDue?: boolean } = {},
 ): Promise<WorkItem[]> {
+  const urgent = `SELECT id FROM (SELECT id FROM work_items WHERE kind = ?3 AND state = 'idle' AND due_at <= ${NOW_MS}
+                           ORDER BY priority DESC, due_at LIMIT ?4)`;
+  const expired = `SELECT id FROM (SELECT id FROM work_items WHERE kind = ?3 AND state = 'leased' AND lease_until < ${NOW_MS}
+                           ORDER BY lease_until LIMIT ?4)`;
+  const parked = `SELECT id FROM (SELECT id FROM work_items WHERE kind = ?3 AND state = 'parked' AND due_at <= ${NOW_MS}
+                           ORDER BY due_at LIMIT ?4)`;
+  // The reserved share (#26 §2.3): abandoned, parked and routine work first, so
+  // a steady flow of urgent work can't starve it.
+  const routine = `SELECT id FROM (SELECT id FROM work_items WHERE kind = ?3 AND state = 'idle' AND priority = 0
+                           AND due_at <= ${NOW_MS} ORDER BY due_at LIMIT ?4)`;
+  const one = `SELECT id FROM work_items WHERE kind = ?3 AND show_id = ?5 AND scope = '' AND state = 'idle'
+                           AND COALESCE(backoff_until, 0) <= ${NOW_MS}${options.evenIfNotDue ? "" : ` AND due_at <= ${NOW_MS}`}`;
+  const sources = options.showId !== undefined ? [one] : options.reserve ? [expired, parked, routine] : [urgent, expired, parked];
   const outcome = await guardedBatch(db, ctx, (g) => [
     db.prepare(
       `UPDATE work_items SET state = 'leased', lease_owner = ?1, lease_until = ${NOW_MS} + ?2
-        WHERE id IN (
-          SELECT id FROM (SELECT id FROM work_items WHERE kind = ?3 AND state = 'idle' AND due_at <= ${NOW_MS}
-                           ORDER BY priority DESC, due_at LIMIT ?4)
-          UNION ALL
-          SELECT id FROM (SELECT id FROM work_items WHERE kind = ?3 AND state = 'leased' AND lease_until < ${NOW_MS}
-                           ORDER BY lease_until LIMIT ?4)
-          UNION ALL
-          SELECT id FROM (SELECT id FROM work_items WHERE kind = ?3 AND state = 'parked' AND due_at <= ${NOW_MS}
-                           ORDER BY due_at LIMIT ?4)
+        WHERE id IN (${sources.join(" UNION ALL ")}
           LIMIT ?4)
           AND ${g.where}`,
-    ).bind(ctx.owner, WORK_LEASE_MS, kind, limit),
+    ).bind(ctx.owner, WORK_LEASE_MS, kind, limit, ...(options.showId !== undefined ? [options.showId] : [])),
   ]);
   if (!outcome.ok) return [];
   return readAll<WorkItem>(
     ctx,
     db.prepare(
-      `SELECT id, kind, show_id, scope, attempts FROM work_items
-        WHERE lease_owner = ? AND state = 'leased' ORDER BY priority DESC, due_at`,
-    ).bind(ctx.owner),
+      `SELECT id, kind, show_id, scope, attempts, reason, wanted_version, wanted_tries FROM work_items
+        WHERE lease_owner = ? AND state = 'leased' AND kind = ? ORDER BY priority DESC, due_at`,
+    ).bind(ctx.owner, kind),
   );
 }
 
@@ -93,12 +104,27 @@ export async function completeWork(
   itemId: string,
   nextDueAt: number,
   extra: (holdsLease: string) => D1PreparedStatement[] = () => [],
+  /** Why it is due next. Without it, priority and reason stay as they are. A
+   *  request that arrived during the lease keeps its own priority. */
+  next?: {
+    priority: number; reason: string; wantedVersion: number | null; wantedTries: number;
+    /** wanted_version when the item was claimed. A newer hint is kept. */
+    claimedVersion: number | null;
+  },
 ): Promise<boolean> {
   const outcome = await guardedBatch(db, ctx, (g) => {
     const holdsLease = `EXISTS (SELECT 1 FROM work_items WHERE id = ${sqlId(itemId)}
       AND lease_owner = ${sqlId(ctx.owner)} AND state = 'leased')`;
     return [
       ...extra(`${g.where} AND ${holdsLease}`),
+      ...(next ? [db.prepare(
+        `UPDATE work_items SET
+           priority = CASE WHEN requested_due_at IS NULL THEN ?1 ELSE priority END,
+           reason = CASE WHEN requested_due_at IS NULL THEN ?2 ELSE reason END,
+           wanted_tries = CASE WHEN wanted_version IS ?6 THEN ?4 ELSE 0 END,
+           wanted_version = CASE WHEN wanted_version IS ?6 THEN ?3 ELSE wanted_version END
+          WHERE id = ?5 AND ${g.where} AND ${holdsLease}`,
+      ).bind(next.priority, next.reason, next.wantedVersion, next.wantedTries, itemId, next.claimedVersion)] : []),
       db.prepare(
         `UPDATE work_items SET state = 'idle', lease_owner = NULL, lease_until = NULL,
            due_at = MIN(?1, COALESCE(requested_due_at, ?1)), requested_due_at = NULL,
@@ -108,6 +134,18 @@ export async function completeWork(
     ];
   });
   return outcome.ok && outcome.results[outcome.results.length - 1]!.meta.changes > 0;
+}
+
+/** Returns a lease without counting a failure: provider-wide outages, no quota
+ *  (#26 §2.4). The item stays as urgent as it was. */
+export async function deferWork(db: D1Database, ctx: WriteContext, itemId: string, dueAt: number): Promise<boolean> {
+  const outcome = await guardedBatch(db, ctx, (g) => [
+    db.prepare(
+      `UPDATE work_items SET state = 'idle', lease_owner = NULL, lease_until = NULL, due_at = ?1, requested_due_at = NULL
+        WHERE id = ?2 AND lease_owner = ?3 AND state = 'leased' AND ${g.where}`,
+    ).bind(dueAt, itemId, ctx.owner),
+  ]);
+  return outcome.ok && outcome.results[0]!.meta.changes > 0;
 }
 
 /** Backoff min(2^attempts × 5 min, 24 h) with jitter; parked after 8 failures. */

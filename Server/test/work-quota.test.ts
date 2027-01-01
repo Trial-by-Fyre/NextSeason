@@ -129,7 +129,7 @@ describe("quota reservations (design §7.1)", () => {
     const feb = monthlyPeriodKey(Date.UTC(2027, 0, 15), 15);
     expect(jan).toBe("2026-12@15");
     expect(feb).toBe("2027-01@15");
-    const bulk = { ...MOTN_POLICY, maxUnitsPerReservation: 1000, enabledFlag: undefined };
+    const bulk = { ...MOTN_POLICY, maxUnitsPerReservation: 1000, enabledFlag: undefined, exclusiveAccount: false };
     expect((await reserve(deps(), ctx, bulk, jan, 800, "normal")).ok).toBe(true);
     expect((await reserve(deps(), ctx, bulk, jan, 1, "normal")).ok).toBe(false);
     const late = await reserve(deps(), ctx, bulk, feb, 1, "normal");
@@ -144,8 +144,8 @@ describe("quota reservations (design §7.1)", () => {
   it("provider header raises usage and never lowers it (P1-23)", async () => {
     const ctx = await openContext(db());
     await reserve(deps(), ctx, small, "p1", 1, "normal");
-    await reconcileFromHeader(db(), ctx, "motn", "p1", 6);
-    await reconcileFromHeader(db(), ctx, "motn", "p1", 2);
+    await reconcileFromHeader(deps(), ctx, "motn", "p1", 6);
+    await reconcileFromHeader(deps(), ctx, "motn", "p1", 2);
     expect((await bucket())!.used).toBe(6);
   });
 
@@ -164,7 +164,12 @@ describe("quota reservations (design §7.1)", () => {
     const ctx = await openContext(db());
     const broken = new Proxy(journal(), {
       get(obj, prop) {
-        if (prop === "prepare") return () => { throw new Error("D1_ERROR: journal down"); };
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("INSERT INTO quota_checkpoints")) throw new Error("D1_ERROR: journal down");
+            return obj.prepare(sql);
+          };
+        }
         const v = Reflect.get(obj, prop);
         return typeof v === "function" ? v.bind(obj) : v;
       },
@@ -195,6 +200,9 @@ describe("quota reservations (design §7.1)", () => {
     // Kill switch (motn_enabled is off by default).
     expect(await reserve(deps(), ctx, MOTN_POLICY, "p1", 1, "normal")).toEqual({ ok: false, reason: "provider_disabled" });
     await setFlag("motn_enabled", "1");
+    // On, but this backend doesn't hold the account (#26 §4.6).
+    expect(await reserve(deps(), ctx, MOTN_POLICY, "p1", 1, "normal")).toEqual({ ok: false, reason: "not_active" });
+    await db().prepare(`UPDATE provider_state SET activated_at = 1 WHERE provider = 'motn'`).run();
     expect((await reserve(deps(), ctx, MOTN_POLICY, "p1", 1, "normal")).ok).toBe(true);
   });
 

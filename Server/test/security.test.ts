@@ -71,11 +71,19 @@ const PAYLOADS: Record<string, (w: World) => { subject: string; payload: Payload
       },
     },
   }),
+  quota_corrected: () => ({ subject: "provider:motn", payload: { periodKey: "p", used: 0, epoch: 1 } }),
+  motn_activated: () => ({ subject: "provider:motn", payload: { periodKey: "p", used: 5, provisional: 1, seen: 5, epoch: 1, hard: 1000, planning: 800, provisionalLimit: 80 } }),
+  motn_deactivated: () => ({ subject: "provider:motn", payload: {} }),
+  motn_limits: () => ({ subject: "provider:motn", payload: { hard: 900, planning: 700, provisional: 70, periodKey: "p", previous: { hard: 1000, planning: 800, provisional: 80 } } }),
+  motn_show_matched: () => ({ subject: "show:1", payload: { showId: 1, lookupId: "6" } }),
+  motn_season_matched: () => ({ subject: "show:1", payload: { showId: 1, title: "Season 1", season: 2 } }),
+  motn_alias_decided: () => ({ subject: "motn-alias:US:hbo", payload: { country: "US", oldService: "hbo", newService: "max", approved: 1 } }),
+  motn_freeze_confirmed: () => ({ subject: "motn-freeze:US:netflix", payload: { country: "US", service: "netflix" } }),
 };
 
 // Fields that change on every application by design: the self-record (§4.1)
 // and the projection token / due times (§6.6).
-const VOLATILE = ["security_changed_at", "security_effects.at", "config_ops.at", "projection_token", "projection_due_at", "readiness_push_due_at", "status_signed_at"];
+const VOLATILE = ["security_changed_at", "security_effects.at", "config_ops.at", "decided_at", "projection_token", "projection_due_at", "readiness_push_due_at", "status_signed_at"];
 
 async function apply(action: string, subject: string, payload: Payload, opId: string, mode: "live" | "replay" = "live") {
   await db().batch(effectStatements({ db: db(), where: "1 = 1", opId, subject, backend: "dev", mode }, action, payload));

@@ -59,7 +59,8 @@ describe("Worker entry points", () => {
     await onQueue(messageBatch("nextseason-dev-dispatch-dlq", []), testEnv(queue));
     expect(await count(`SELECT COUNT(*) FROM heartbeats WHERE name IN ('consumer','dlq_consumer') AND last_success_at IS NOT NULL`)).toBe(2);
     expect(await count(`SELECT queue_messages FROM usage_daily WHERE component = 'queue:consumer'`)).toBe(1);
-    // No handler for fanout in Phase 1: the row parks rather than being lost.
-    expect(await count(`SELECT COUNT(*) FROM outbox WHERE state = 'parked'`)).toBe(1);
+    // Until #27, fan-out completes without deliveries (#26 §5).
+    expect(await count(`SELECT COUNT(*) FROM outbox WHERE state = 'done'`)).toBe(1);
+    expect(await count(`SELECT COUNT(*) FROM deliveries`)).toBe(0);
   });
 });

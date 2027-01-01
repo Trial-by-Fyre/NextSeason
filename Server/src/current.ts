@@ -12,6 +12,9 @@ import { eligibleShows } from "./projection";
 import { DAY_MS, RANDOM_TOKEN } from "./security/sql";
 
 const READINESS_MS = 72 * 3_600_000;
+/** A show whose TVMaze data was last validated longer ago
+ *  isn't monitored, nor is any show while the provider is off (#26 §3.5). */
+const STALE_MS = 48 * 3_600_000;
 
 /** Q1: readiness never promises past what is already known to end sooner:
  *  the earliest of 72 hours, the plan's own validity (verified expiry or the
@@ -56,12 +59,14 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
 
   const { results: associations } = await db.prepare(
     `SELECT a.show_id, a.state, a.added_at, a.effective_monitoring, s.validation, s.admitted_at,
-            EXISTS (SELECT 1 FROM provider_snapshots p WHERE p.show_id = a.show_id) AS has_snapshot
+            p.show_id IS NOT NULL AS has_snapshot, p.last_validated_at
        FROM watchlist_associations a LEFT JOIN shows s ON s.id = a.show_id
+       LEFT JOIN provider_snapshots p ON p.show_id = a.show_id AND p.provider = 'tvmaze' AND p.scope = ''
       WHERE a.installation_id = ? ORDER BY a.sort_order, a.show_id`,
   ).bind(auth.installationId).all<{
     show_id: number; state: string; added_at: number; effective_monitoring: number;
     validation: string | null; admitted_at: number | null; has_snapshot: number;
+    last_validated_at: number | null;
   }>();
   const provisionalExpired = row.status === "provisional" && (row.provisional_expires_at ?? 0) <= now;
   const switchedOff = row.status === "provisional" && !rc.flags.provisionalEnabled;
@@ -76,6 +81,7 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
     else if (a.validation === "invalid") serverMonitoring = "invalid_show";
     else if (a.admitted_at === null) serverMonitoring = quotaUsed ? "deferred_quota" : "pending_validation";
     else if (!a.has_snapshot) serverMonitoring = "baseline_pending";
+    else if (!rc.flags.tvmazeEnabled || (a.last_validated_at ?? 0) < now - STALE_MS) serverMonitoring = "provider_stale";
     else serverMonitoring = a.effective_monitoring === 1 ? "active" : "pending_validation";
     return { tvmazeId: a.show_id, serverMonitoring };
   });

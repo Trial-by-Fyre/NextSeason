@@ -2,7 +2,7 @@
 
 import { guardedBatch, type WriteContext } from "./db/guarded";
 import { NOW_MS } from "./db/sql";
-import { log } from "./log";
+import { errorCode, log } from "./log";
 
 export type Severity = "info" | "warning" | "critical";
 
@@ -25,6 +25,15 @@ export async function raiseAlert(
          severity = excluded.severity, state = 'open', resolved_at = NULL`,
     ).bind(key, severity),
   ]);
+}
+
+/** For alerts and statistics that must never keep required work from being done. */
+export async function quietly(work: () => Promise<unknown>): Promise<void> {
+  try {
+    await work();
+  } catch (error) {
+    log("side_write_failed", { code: errorCode(error) });
+  }
 }
 
 export async function resolveAlert(db: D1Database, ctx: WriteContext, key: string): Promise<void> {
@@ -78,7 +87,7 @@ const ENQUEUED_EXPECTATION_MS = 3 * 60 * 60 * 1000;
 export async function watchdog(
   db: D1Database,
   ctx: WriteContext,
-  options: { maintenance: boolean; dispatchEnabled: boolean },
+  options: { maintenance: boolean; dispatchEnabled: boolean; tvmazeEnabled?: boolean; motnEnabled?: boolean },
 ): Promise<string[]> {
   if (options.maintenance) return [];
   const { results } = await db
@@ -96,6 +105,15 @@ export async function watchdog(
     .all<{ name: string }>();
   let names = results.map((r) => r.name);
   if (!options.dispatchEnabled) names = names.filter((n) => n !== "dispatch");
+  // The provider Worker (#26) runs its job only while it is switched on. It is
+  // separate, so a missing deployment or cron leaves no heartbeat at all: that
+  // counts as stale too, once it has had time to start.
+  for (const [name, enabled, grace] of [
+    ["tvmaze", options.tvmazeEnabled, 6 * 60_000], ["motn", options.motnEnabled, 45 * 60_000], // three runs each
+  ] as const) {
+    if (!enabled || (await justSwitchedOn(db, `${name}_enabled`, grace))) names = names.filter((n) => n !== name);
+    else if (!(await db.prepare(`SELECT 1 AS h FROM heartbeats WHERE name = ?`).bind(name).first())) names.push(name);
+  }
   if (names.some((n) => CONSUMER_HEARTBEATS.includes(n))) {
     // Enqueued rows carry expected_by = enqueued_at + 3 h (outbox_inflight index).
     const waiting = await db
@@ -106,6 +124,11 @@ export async function watchdog(
   }
   for (const name of names) await raiseAlert(db, ctx, `heartbeat_stale:${name}`, "warning");
   return names;
+}
+
+async function justSwitchedOn(db: D1Database, key: string, graceMs: number): Promise<boolean> {
+  return (await db.prepare(`SELECT 1 AS j FROM config_ops WHERE key = ?1 AND at > ${NOW_MS} - ?2 LIMIT 1`)
+    .bind(key, graceMs).first()) !== null;
 }
 
 export interface UsageDelta {

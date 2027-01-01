@@ -55,6 +55,15 @@ export const RULES: Rule[] = [
     ],
   },
   {
+    name: "detection_log",
+    statements: (db, where) => [
+      db.prepare(
+        `DELETE FROM detection_log WHERE id IN (SELECT id FROM detection_log
+           WHERE detected_at < ${olderThan(400)} LIMIT ${PURGE_BATCH}) AND ${where}`,
+      ),
+    ],
+  },
+  {
     name: "quota_reservations",
     statements: (db, where) => [
       db.prepare(

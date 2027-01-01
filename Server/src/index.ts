@@ -3,7 +3,7 @@
 // the security catalog, replay, owner requests and lifecycle jobs.
 
 import { getFlags, schemaCompatible } from "./config";
-import { openContext, type WriteContext } from "./db/guarded";
+import { openContext } from "./db/guarded";
 import { getJournalFlags, purgeJournal, resolvePending } from "./journal";
 import { errorCode, log } from "./log";
 import { flushUsage, heartbeatFinish, heartbeatStart, raiseAlert, reportLegacyAttestations, watchdog } from "./ops";
@@ -18,6 +18,7 @@ import { cleanupUnknownShows, runAdmission } from "./admission";
 import { runHistoryRecovery } from "./entitlements/notifications";
 import { runStatusJob } from "./entitlements/status-job";
 import { handleRequest } from "./http/entry";
+import { runJob } from "./job";
 import { runLifecycle } from "./lifecycle";
 import { runProjectionCron } from "./projection";
 import { runOwnerRequests } from "./security/owner-requests";
@@ -43,33 +44,13 @@ export function setServicesForTest(env: Env, services: Services | undefined): vo
   else servicesCache = new WeakMap();
 }
 
-/** Outbox handlers by kind. #27 registers `fanout`; Phase 1 has none, so a
- *  fanout row parks with `unknown_kind` rather than being lost. */
-export const handlers: Record<string, Handler> = {};
+/** Outbox handlers by kind. Until #27, `fanout` completes without deliveries:
+ *  the events stay, and old ones never turn into pushes when #27 arrives. */
+export const handlers: Record<string, Handler> = { fanout: async () => undefined };
 
 export const CRON_DISPATCH = "* * * * *";
 export const CRON_MAINTENANCE = "*/5 * * * *";
 export const CRON_DAILY = "17 3 * * *";
-
-async function runJob(
-  env: Env,
-  name: string,
-  intervalMs: number,
-  job: (ctx: WriteContext) => Promise<void>,
-): Promise<void> {
-  const ctx = await openContext(env.DB);
-  try {
-    await heartbeatStart(env.DB, ctx, name, intervalMs);
-    await job(ctx);
-    await heartbeatFinish(env.DB, ctx, name);
-  } catch (error) {
-    log("job_failed", { job: name, code: errorCode(error) });
-    await heartbeatFinish(env.DB, ctx, name, errorCode(error)).catch(() => undefined);
-    throw error;
-  } finally {
-    await flushUsage(env.DB, ctx, `cron:${name}`).catch(() => undefined);
-  }
-}
 
 export async function scheduled(cron: string, env: Env): Promise<void> {
   const journalFlags = await getJournalFlags(env.JOURNAL);
@@ -113,7 +94,10 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
         await settleExpired(env.DB, ctx);
         await resolvePending(env.JOURNAL, env.DB);
         await outboxHealth(env.DB, ctx, { dispatchEnabled: flags.dispatchEnabled, maintenance: false });
-        await watchdog(env.DB, ctx, { maintenance: false, dispatchEnabled: flags.dispatchEnabled });
+        await watchdog(env.DB, ctx, {
+          maintenance: false, dispatchEnabled: flags.dispatchEnabled, tvmazeEnabled: flags.tvmazeEnabled,
+          motnEnabled: flags.motnEnabled,
+        });
         await runStatusJob(env, services, ctx, flags);
         // A history recovery window in progress resumes every 5 minutes (F13).
         if (await readCheckpoint(env.DB, "history_recovery")) {

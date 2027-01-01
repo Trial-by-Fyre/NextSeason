@@ -8,6 +8,8 @@ const allowedFields = new Set([
   "installationHash", "status",
   // Counts and window bounds for history recovery (numbers only).
   "pages", "fetched", "applied", "recorded", "duplicate", "invalid", "windowStart", "windowEnd",
+  // Provider runs (#26): counts only.
+  "requests", "events", "calendar", "checked", "lookups", "removed", "used",
 ]);
 
 const secretPatterns: RegExp[] = [

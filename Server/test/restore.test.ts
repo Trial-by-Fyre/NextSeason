@@ -76,6 +76,7 @@ function runbook(restoreId: string) {
       const cps = await journal().prepare(`SELECT * FROM quota_checkpoints`).all<Record<string, unknown>>();
       const canary = await db().prepare(`SELECT value FROM config WHERE key = 'restore_canary'`).first<{ value: string }>();
       const seq = await db().prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM events`).first<{ s: number }>();
+      await runSql(db(), "step6-motn.sql");
       await runSql(db(), "step6-main.sql", { checkpoints: checkpointSelect(cps.results) });
       return runSql(journal(), "step6-journal.sql", { canary: canary!.value, events_seq: seq!.s, restore_id: restoreId });
     },

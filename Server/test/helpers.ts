@@ -57,6 +57,24 @@ export function faulty(target: D1Database, plan: FaultPlan): D1Database & { batc
   }) as D1Database & { batches: number };
 }
 
+/** A database in which every statement matching `sql` fails when it runs, and
+ *  with it its whole batch. `times`: only the first ones. */
+export function failingOn(target: D1Database, sql: RegExp, times = Infinity): D1Database & { failed: number } {
+  let failed = 0;
+  return new Proxy(target, {
+    get(obj, prop) {
+      if (prop === "failed") return failed;
+      if (prop === "prepare") return (text: string) => {
+        if (!sql.test(text) || failed >= times) return obj.prepare(text);
+        failed++;
+        return obj.prepare("SELECT injected FROM failure");
+      };
+      const value = Reflect.get(obj, prop);
+      return typeof value === "function" ? value.bind(obj) : value;
+    },
+  }) as D1Database & { failed: number };
+}
+
 // ----------------------------------------------------------- fake queue
 export class FakeQueue {
   sent: { body: DispatchMessage }[] = [];

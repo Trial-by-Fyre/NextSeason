@@ -1,7 +1,7 @@
 // Configuration flags (design §7.3). Flags are cached for 60 s per isolate.
 // The fence is never read from here: openContext reads it uncached.
 
-export const MIN_SCHEMA = 2;
+export const MIN_SCHEMA = 4;
 /** Highest breaking (contract) schema version this build understands (§9). */
 export const KNOWN_BREAKING_SCHEMA = 1;
 const FLAG_TTL_MS = 60_000;
@@ -28,6 +28,10 @@ export interface Flags {
   authenticatedHourly: number;
   /** Accept App Attest attestations without the iOS 27 extensions (#25, Dec 22). */
   legacyAttestationEnabled: boolean;
+  // Phase 3b (#26): the owner changes these with motn-limits.
+  motnHardLimit: number;
+  motnPlanningLimit: number;
+  motnProvisionalLimit: number;
 }
 
 let cache: { flags: Flags; at: number } | undefined;
@@ -64,6 +68,9 @@ export async function getFlags(db: D1Database, nowMs = Date.now()): Promise<Flag
     newShowDaily: num("new_show_daily", 5000),
     authenticatedHourly: num("authenticated_hourly", 20000),
     legacyAttestationEnabled: bool("legacy_attestation_enabled"),
+    motnHardLimit: num("motn_hard_limit", 1000),
+    motnPlanningLimit: num("motn_planning_limit", 800),
+    motnProvisionalLimit: num("motn_provisional_limit", 80),
   };
   cache = { flags, at: nowMs };
   return flags;

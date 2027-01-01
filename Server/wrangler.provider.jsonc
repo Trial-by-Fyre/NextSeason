@@ -2,7 +2,7 @@
 // only cron triggers, and uses the same databases as the public Worker, so its
 // database IDs must match wrangler.jsonc. It has its own CPU limit: reading
 // provider data needs far more than the public Worker's 300 ms. Deploy both
-// together. The limit is provisional until the hosted run. The secret MOTN_API_KEY
+// together. The hosted run (#26) used at most 4,780 ms. The secret MOTN_API_KEY
 // exists on one backend only and is set with scripts/ops/motn-handover.sh.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",

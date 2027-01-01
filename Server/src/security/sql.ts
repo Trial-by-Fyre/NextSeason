@@ -58,13 +58,24 @@ export function displaceLinks(db: D1Database, where: string, installationId: str
   ];
 }
 
+/** Ends waiting alerts without sending them. Once a try may have reached Apple
+ *  the alert can't end as "never sent" (#27 §3.1). */
+export function endPending(db: D1Database, where: string, reason: string, which = "1", ...params: unknown[]) {
+  if (!/^[a-z_]+$/.test(reason)) throw new Error("bad reason");
+  return db.prepare(
+    `UPDATE deliveries SET state = CASE WHEN ambiguous > 0 THEN 'apns_ambiguous' ELSE 'suppressed' END,
+            reason = '${reason}', updated_at = ${NOW_MS}
+      WHERE state = 'pending' AND ${which} AND ${where}`,
+  ).bind(...params);
+}
+
 /**
  * Every private table with an installation-ID column (§3.6). The
  * completeness test (P2-46) compares this list with sqlite_master, so a table
  * added later fails until it joins here.
  */
 export const INSTALLATION_ROW_TABLES = {
-  delete: ["apns_tokens", "watchlist_associations", "entitlement_links", "pending_links", "deliveries", "challenges"],
+  delete: ["apns_tokens", "season_push_history", "watchlist_associations", "entitlement_links", "pending_links", "deliveries", "challenges"],
   nullify: [
     ["complimentary_claims", "installation_id"],
     ["link_displacements", "displaced_installation_id"],

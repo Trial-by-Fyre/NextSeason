@@ -151,9 +151,14 @@ interface SubRow {
 }
 
 export async function readSubscriptionFacts(db: D1Database, otids: string[]): Promise<Map<string, SubscriptionFacts>> {
-  const map = new Map<string, SubscriptionFacts>();
-  if (otids.length === 0) return map;
-  const { results } = await db.prepare(
+  if (otids.length === 0) return new Map();
+  const { results } = await db.prepare(subscriptionFactsSql(`SELECT value FROM json_each(?)`))
+    .bind(JSON.stringify(otids)).all<Record<string, unknown>>();
+  return subscriptionFacts(results);
+}
+
+/** The facts of the subscriptions whose IDs `ids` selects, as its column `value`. */
+export const subscriptionFactsSql = (ids: string) =>
     `SELECT o.value AS original_transaction_id, s.status, s.confirmed_inactive_at,
             t.expires_date,
             CASE WHEN t.transaction_id IS NULL THEN NULL
@@ -161,13 +166,15 @@ export async function readSubscriptionFacts(db: D1Database, otids: string[]): Pr
             t.is_upgraded, s.status_expires_date,
             s.status_grace_expires_date AS grace_end,
             c.uncertain_since, a.refresh_required
-       FROM json_each(?) o
+       FROM (${ids}) o
        LEFT JOIN sub_status s ON s.original_transaction_id = o.value
        LEFT JOIN sub_transactions t ON t.transaction_id = s.last_transaction_id
        LEFT JOIN entitlement_counters c ON c.entitlement_kind = 'subscription' AND c.entitlement_id = o.value
-       LEFT JOIN apple_lookups a ON a.original_transaction_id = o.value`,
-  ).bind(JSON.stringify(otids)).all<SubRow>();
-  for (const r of results) {
+       LEFT JOIN apple_lookups a ON a.original_transaction_id = o.value`;
+
+export function subscriptionFacts(rows: Record<string, unknown>[]): Map<string, SubscriptionFacts> {
+  const map = new Map<string, SubscriptionFacts>();
+  for (const r of rows as unknown as SubRow[]) {
     map.set(r.original_transaction_id, {
       originalTransactionId: r.original_transaction_id,
       status: r.status,

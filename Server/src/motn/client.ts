@@ -38,6 +38,9 @@ export interface MotnShow {
   countries: string[];
 }
 
+/** `name`: what MotN calls it for people, if it says. */
+export interface MotnService { id: string; name: string | null }
+
 export interface QuotaHeaders { granted: number | null; used: number | null; resetAt: number | null }
 
 export type MotnResult<T> = { quota: QuotaHeaders | null } & (
@@ -211,20 +214,20 @@ export function fetchShow(
   });
 }
 
-/** Every country's service IDs. One unit for all countries. */
-export function fetchServices(fetcher: Fetcher, key: string): Promise<MotnResult<Record<string, string[]>>> {
+/** Every country's services. One unit for all countries. */
+export function fetchServices(fetcher: Fetcher, key: string): Promise<MotnResult<Record<string, MotnService[]>>> {
   return request(fetcher, key, "/countries", async (body) => {
     const raw: Record<string, unknown> = {};
     const framer = new Framer((country, value) => { raw[country] = value; });
     await chunks(body, 20_000_000, (bytes) => framer.push(bytes));
     framer.finish();
     if (Object.keys(raw).length === 0) throw new Unusable("countries");
-    const out: Record<string, string[]> = {};
+    const out: Record<string, MotnService[]> = {};
     for (const [country, entry] of Object.entries(raw)) {
       if (!/^[a-z]{2}$/.test(country) || !isObject(entry) || !Array.isArray(entry.services)) throw new Unusable("countries");
       out[country.toUpperCase()] = (entry.services as unknown[]).map((s) => {
         if (!isObject(s) || typeof s.id !== "string" || s.id === "") throw new Unusable("countries");
-        return s.id;
+        return { id: s.id, name: typeof s.name === "string" && s.name.trim() !== "" ? s.name.trim().slice(0, 60) : null };
       });
     }
     return out;

@@ -87,7 +87,7 @@ const ENQUEUED_EXPECTATION_MS = 3 * 60 * 60 * 1000;
 export async function watchdog(
   db: D1Database,
   ctx: WriteContext,
-  options: { maintenance: boolean; dispatchEnabled: boolean; tvmazeEnabled?: boolean; motnEnabled?: boolean },
+  options: { maintenance: boolean; dispatchEnabled: boolean; tvmazeEnabled?: boolean; motnEnabled?: boolean; pushEnabled?: boolean },
 ): Promise<string[]> {
   if (options.maintenance) return [];
   const { results } = await db
@@ -105,11 +105,12 @@ export async function watchdog(
     .all<{ name: string }>();
   let names = results.map((r) => r.name);
   if (!options.dispatchEnabled) names = names.filter((n) => n !== "dispatch");
-  // The provider Worker (#26) runs its job only while it is switched on. It is
+  // The provider and push Workers run their jobs only while switched on. They are
   // separate, so a missing deployment or cron leaves no heartbeat at all: that
   // counts as stale too, once it has had time to start.
   for (const [name, enabled, grace] of [
     ["tvmaze", options.tvmazeEnabled, 6 * 60_000], ["motn", options.motnEnabled, 45 * 60_000], // three runs each
+    ["push", options.pushEnabled, 6 * 60_000],
   ] as const) {
     if (!enabled || (await justSwitchedOn(db, `${name}_enabled`, grace))) names = names.filter((n) => n !== name);
     else if (!(await db.prepare(`SELECT 1 AS h FROM heartbeats WHERE name = ?`).bind(name).first())) names.push(name);

@@ -1,8 +1,8 @@
 # NextSeason V2 backend
 
-Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24, the Phase 2 registration, entitlements and sync server from #25, and the Phase 3 TV data providers from #26. The protocol is in #23. The full designs are [Phase 1](../Documentation/V2/phase1-design.md), [Phase 2](../Documentation/V2/phase2-design.md) and [Phase 3](../Documentation/V2/phase3-design.md), with later decisions in #24, #25 and #26.
+Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24, the Phase 2 registration, entitlements and sync server from #25, the Phase 3 TV data providers from #26, and the push alerts from #27 (in progress). The protocol is in #23. The full designs are [Phase 1](../Documentation/V2/phase1-design.md), [Phase 2](../Documentation/V2/phase2-design.md) and [Phase 3](../Documentation/V2/phase3-design.md), with later decisions in #24, #25 and #26.
 
-The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until #26/#27.
+The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until the last stage of #27.
 
 New registrations are controlled by two separate switches, both off by default:
 
@@ -11,7 +11,7 @@ New registrations are controlled by two separate switches, both off by default:
 
 **To stop all new registrations, turn off both.** Neither switch turns off the rest of the API: installations that already have a credential can still sync and delete their data, and App Store notifications are still accepted.
 
-Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. Fan-out and APNs arrive in #27; until then, fan-out rows complete without deliveries.
+Cron jobs dispatch the outbox, sweep, settle quota, resolve the security journal, check for restores, run owner requests, project monitoring, admit new shows, refresh subscription status, recover notification history, run lifecycle purges and purge old data. For each alerting event the queue consumer creates one delivery per installation that should hear of it (`src/push/fanout.ts`).
 
 ## Provider Worker
 
@@ -26,6 +26,17 @@ The free plan is one account with 1,000 units a month, so **only one backend hol
 - Calls stop, with a critical alert, if the key is refused, the plan is smaller than expected, or the reset date doesn't match. A period's first call goes alone until its reply confirms the reset date.
 - **After a database restore MotN stays off** (alert `motn_waits_after_restore`), because the restored database may not know MotN's latest count or that calls were stopped. After runbook step 7, check the plan, the reset date and the usage on MotN's dashboard, then run `scripts/ops/motn-handover.sh restored <backend> <used>`.
 - Matches MotN gets wrong, renamed services and mass losses are settled with `security-op.sh` (`motn-show-match`, `motn-season-match`, `motn-alias`, `motn-freeze-confirm`). The alert's key names what to decide.
+
+## Push Worker
+
+Alerts are sent by a third Worker per backend, `src/push.ts` with `wrangler.push.jsonc`. It runs every minute, has no public address and is the only holder of the APNs key (secrets `APNS_KEY_ID`, `APNS_PRIVATE_KEY`). Before each alert it checks once more that the person should still get it and that it is still true. All three Workers are deployed together, because a build that doesn't know the database's schema stops.
+
+- **Switches**, all set with `security-op.sh config-set`: `push_enabled` (off by default), `push_rollout_percent` (0 by default) and `push_daily_limit` (20 alerts per installation in 24 hours; premiere alerts are always sent). Turning push off ends waiting alerts, and news from before it was turned on is never pushed. `dispatch_enabled` pauses sending and keeps the alerts.
+- **Apple's answers:** "accepted" means accepted by Apple, never shown on a phone. Without a clear answer an alert is tried once more, so a rare duplicate is possible.
+- **A token is disabled** only if Apple says so and the same key, host and topic work for another installation. If more than 10 of the last 200 answers are bad tokens, or 20 in a row, disabling stops (alert `push_token_disabling_stopped`) while sending continues. Find the cause, then set `token_disabling_enabled` to 1.
+- **If Apple refuses our key, team or topic** (alert `push_configuration`), all sending stops, nothing is lost, and it goes on by itself once the setup is right.
+- **After a database restore** the runbook's step 7 records the time. News from before it stays in the app; alerts for premieres still ahead are sent, even if that repeats one.
+- `scripts/ops/push-report.sh` shows results, waiting times and the state of the safeguards.
 
 ## Layout
 
@@ -45,10 +56,11 @@ The free plan is one account with 1,000 units a month, so **only one backend hol
 | `src/provider.ts`, `src/tvmaze` | The provider Worker: TVMaze client, season rules, event classification and the runner |
 | `src/motn` | MotN: reading large replies (`frame`, `client`), season matching (`match`), availability rules (`classify`), pacing (`plan`, `quota`), the runner (`run`) and owner actions (`actions`) |
 | `src/demand.ts`, `src/breaker.ts` | Which shows need watching; one runner per provider and its outage breaker |
+| `src/push.ts`, `src/push` | Alerts: recipients (`fanout`), the check before sending (`rules`), wording (`text`, `zones`), Apple's service (`apns`), the sender (`run`) and what an answer changes (`outcome`) |
 | `src/lifecycle.ts` | Provisional expiry, orphan purge, Phase 2 retention |
 | `scripts/restore` | Owner-run restore runbook. The tests execute the same SQL files. |
 | `scripts/ops/security-op.sh` | Owner security operations (suspend, reset, claims, `config-set`, …), executed by the Worker as journaled owner requests |
-| `scripts/ops/motn-handover.sh`, `scripts/ops/provider-report.sh` | Moves the MotN account between backends; read-only figures about provider monitoring |
+| `scripts/ops/motn-handover.sh`, `scripts/ops/provider-report.sh`, `scripts/ops/push-report.sh` | Moves the MotN account between backends; read-only figures about provider monitoring and alerts |
 | `scripts/ops/replay-outbox.sh` | Owner-run replay of dead or parked outbox rows |
 
 ## Tests
@@ -73,5 +85,5 @@ Fault scenarios in the tests are deterministic interleavings within one process:
 - `scripts/restore/runbook.sh` is the only supported way to restore the main database. A restore done any other way is detected and suspends the system until the runbook is run with `--already-restored`.
 - Queue messages and cross-database references use random UUIDs. Token versions are random 128-bit values, compared only for equality.
 - Never log credentials, tokens, JWS, receipts or Watchlists. Use `log()` from `src/log.ts`.
-- Secrets (Wrangler secrets, never committed): `NOTIFICATION_PATH`, `APPLE_API_ISSUER_ID`, `APPLE_API_KEY_ID`, `APPLE_API_PRIVATE_KEY`, and on `dev` only `STOREKIT_TEST_ROOT_B64`. `TEAM_ID` (JTVUXCB28U, owner-confirmed) is set per backend in `wrangler.jsonc`.
-- Database IDs in `wrangler.jsonc` and `wrangler.provider.jsonc` are placeholders. Creating resources, applying remote migrations, deploying and running the scripts in `scripts/` all change hosted state and need the owner's explicit approval.
+- Secrets (Wrangler secrets, never committed): `NOTIFICATION_PATH`, `APPLE_API_ISSUER_ID`, `APPLE_API_KEY_ID`, `APPLE_API_PRIVATE_KEY`, and on `dev` only `STOREKIT_TEST_ROOT_B64`. The other two Workers hold `MOTN_API_KEY` and the APNs key. `TEAM_ID` (JTVUXCB28U, owner-confirmed) is set per backend in `wrangler.jsonc`.
+- Database IDs in `wrangler.jsonc`, `wrangler.provider.jsonc` and `wrangler.push.jsonc` are placeholders. Creating resources, applying remote migrations, deploying and running the scripts in `scripts/` all change hosted state and need the owner's explicit approval.

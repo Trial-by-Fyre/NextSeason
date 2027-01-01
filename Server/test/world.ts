@@ -32,19 +32,20 @@ export async function seedAssociations(installationId: string, shows: number[], 
   await seedShows(shows);
   await db().batch(shows.map((show, i) =>
     db().prepare(
-      `INSERT INTO watchlist_associations (installation_id, show_id, state, added_at, sort_order, baseline_seq, effective_monitoring)
-       VALUES (?, ?, 'active', ?, ?, 0, ?)`,
+      `INSERT INTO watchlist_associations (installation_id, show_id, state, added_at, sort_order, baseline_seq, effective_monitoring, tracking_id, monitoring_id)
+       VALUES (?1, ?2, 'active', ?3, ?4, 0, ?5, lower(hex(randomblob(16))), CASE WHEN ?5 = 1 THEN lower(hex(randomblob(16))) END)`,
     ).bind(installationId, show, 1_700_000_000_000 + show, i, effective)));
 }
 
 export async function seedToken(installationId: string, token = crypto.randomUUID().replaceAll("-", "").repeat(2)) {
   const hash = await sha(token);
   const version = crypto.randomUUID().replaceAll("-", "");
+  const registration = crypto.randomUUID().replaceAll("-", "");
   await db().prepare(
-    `INSERT INTO apns_tokens (installation_id, token, token_hash, token_version, authorization_status, updated_at)
-     VALUES (?, ?, ?, ?, 'authorized', 0)`,
-  ).bind(installationId, token, hash, version).run();
-  return { token, hash, version };
+    `INSERT INTO apns_tokens (installation_id, token, token_hash, token_version, authorization_status, updated_at, registration_id)
+     VALUES (?, ?, ?, ?, 'authorized', 0, ?)`,
+  ).bind(installationId, token, hash, version, registration).run();
+  return { token, hash, version, registration };
 }
 
 export async function seedLink(kind: "subscription" | "complimentary", ent: string, installationId: string, state = "effective", atid: string | null = null) {

@@ -1,9 +1,9 @@
 // Configuration flags (design §7.3). Flags are cached for 60 s per isolate.
 // The fence is never read from here: openContext reads it uncached.
 
-export const MIN_SCHEMA = 4;
+export const MIN_SCHEMA = 5;
 /** Highest breaking (contract) schema version this build understands (§9). */
-export const KNOWN_BREAKING_SCHEMA = 1;
+export const KNOWN_BREAKING_SCHEMA = 2;
 const FLAG_TTL_MS = 60_000;
 
 export interface Flags {

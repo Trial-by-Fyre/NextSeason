@@ -1,7 +1,7 @@
 import { applyD1Migrations } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { getFlags, schemaCompatible, MIN_SCHEMA } from "../src/config";
+import { getFlags, KNOWN_BREAKING_SCHEMA, schemaCompatible, MIN_SCHEMA } from "../src/config";
 import { openContext } from "../src/db/guarded";
 import { purgeJournal } from "../src/journal";
 import { log, sanitize } from "../src/log";
@@ -156,13 +156,14 @@ describe("retention (design §8)", () => {
     await db().batch([
       db().prepare(`INSERT INTO installations (id, status, environment, created_at, last_contact_at) VALUES ('i1', 'active', 'dev', 0, 0)`),
       db().prepare(`INSERT INTO events (event_key, show_id, kind, payload_json, detected_at, created_guard) VALUES ('e1', 1, 'k', '{}', 0, 'g')`),
-      db().prepare(`INSERT INTO deliveries (id, event_seq, installation_id, state, created_at, updated_at) VALUES ('d1', 1, 'i1', 'accepted', 0, 0)`),
-      db().prepare(`INSERT INTO delivery_attempts (id, delivery_id, attempt, started_at) VALUES ('a1', 'd1', 1, 0)`),
+      db().prepare(`INSERT INTO deliveries (id, installation_id, alert_key, event_seq, show_id, kind, tracking_id, state, due_at, expires_at, created_at, updated_at)
+        VALUES ('d1', 'i1', 'e:1', 1, 1, 'series_ended', 't', 'apns_accepted', 0, 0, 0, 0)`),
+      db().prepare(`INSERT INTO delivery_attempts (id, delivery_id, attempt, apns_id, token_version, registration_id, setup, started_at) VALUES ('a1', 'd1', 1, 'x', 'v', 'r', 's', 0)`),
     ]);
     await purge(db(), await openContext(db()));
     expect(await count(`SELECT COUNT(*) FROM deliveries`)).toBe(0);
     expect(await count(`SELECT COUNT(*) FROM delivery_attempts`)).toBe(0);
-    expect(await count(`SELECT accepted FROM delivery_summaries WHERE event_seq = 1`)).toBe(1);
+    expect(await count(`SELECT count FROM delivery_summaries WHERE day = '1970-01-01' AND kind = 'series_ended' AND state = 'apns_accepted'`)).toBe(1);
   });
 });
 
@@ -212,7 +213,7 @@ describe("schema (design §9)", () => {
   it("an additive migration applied before deploy keeps the running code writable (P1-27a)", async () => {
     await setFlag("schema_version", String(MIN_SCHEMA + 1));
     expect(schemaCompatible(await getFlags(db(), 0))).toBe(true);
-    await setFlag("breaking_schema_version", "2");
+    await setFlag("breaking_schema_version", String(KNOWN_BREAKING_SCHEMA + 1));
     expect(schemaCompatible(await getFlags(db(), 0))).toBe(false);
   });
 
@@ -242,7 +243,10 @@ describe("schema (design §9)", () => {
       ["journal purge", `SELECT seq FROM journal WHERE outcome IN ('committed','failed') AND resolved_at < 0 LIMIT 500`],
       ["journal purge reviewed", `SELECT seq FROM journal WHERE outcome = 'uncertain' AND reviewed_at < 0 LIMIT 500`],
       ["event by key", `SELECT seq FROM events WHERE event_key = 'k'`],
-      ["deliveries purge", `SELECT id FROM deliveries WHERE state IN ('accepted','failed','suppressed','expired') AND updated_at < 0 LIMIT 500`],
+      ["deliveries purge", `SELECT id FROM deliveries WHERE state IN ('apns_accepted','apns_ambiguous','apns_rejected','expired','suppressed') AND updated_at < 0 LIMIT 500`],
+      ["deliveries due", `SELECT id FROM deliveries WHERE state = 'pending' AND due_at <= 0 ORDER BY premiere DESC, due_at LIMIT 50`],
+      ["deliveries expiry", `SELECT id FROM deliveries WHERE state = 'pending' AND premiere = 0 AND expires_at <= 0`],
+      ["deliveries recovery", `SELECT id FROM deliveries WHERE state = 'submitting' AND claimed_at < 0`],
       ["attempts purge", `SELECT id FROM delivery_attempts WHERE started_at < 0 LIMIT 500`],
       ["journal pending", `SELECT seq FROM journal WHERE outcome = 'pending' AND deadline + 1 < 0`],
     ];

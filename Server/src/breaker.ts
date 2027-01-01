@@ -30,12 +30,15 @@ interface State { failures: number; open_level: number; open_until: number | nul
 export class Breaker {
   private constructor(
     private db: D1Database, private ctx: WriteContext, private provider: string, private state: State,
+    private warnAfter: number, private criticalAfter: number,
   ) {}
 
-  static async load(db: D1Database, ctx: WriteContext, provider: string): Promise<Breaker> {
+  static async load(
+    db: D1Database, ctx: WriteContext, provider: string, warnAfter = 2 * HOUR, criticalAfter = 12 * HOUR,
+  ): Promise<Breaker> {
     const row = await db.prepare(`SELECT failures, open_level, open_until, opened_at FROM provider_state WHERE provider = ?`)
       .bind(provider).first<State>();
-    return new Breaker(db, ctx, provider, row ?? { failures: 0, open_level: 0, open_until: null, opened_at: null });
+    return new Breaker(db, ctx, provider, row ?? { failures: 0, open_level: 0, open_until: null, opened_at: null }, warnAfter, criticalAfter);
   }
 
   /** Closed, or open long enough for one probe. */
@@ -67,8 +70,8 @@ export class Breaker {
     };
     await this.save();
     const outage = now - this.state.opened_at!;
-    if (outage >= 2 * HOUR) {
-      await raiseAlert(this.db, this.ctx, `provider_outage:${this.provider}`, outage >= 12 * HOUR ? "critical" : "warning");
+    if (outage >= this.warnAfter) {
+      await raiseAlert(this.db, this.ctx, `provider_outage:${this.provider}`, outage >= this.criticalAfter ? "critical" : "warning");
     }
   }
 

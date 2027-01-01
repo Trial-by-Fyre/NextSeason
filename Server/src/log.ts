@@ -10,6 +10,8 @@ const allowedFields = new Set([
   "pages", "fetched", "applied", "recorded", "duplicate", "invalid", "windowStart", "windowEnd",
   // Provider runs (#26): counts only.
   "requests", "events", "calendar", "checked", "lookups", "removed", "used",
+  // Push runs (#27): counts only.
+  "sent", "accepted", "ambiguous", "refused", "suppressed", "expired",
 ]);
 
 const secretPatterns: RegExp[] = [

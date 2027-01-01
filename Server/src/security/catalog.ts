@@ -8,11 +8,12 @@
 // itself; the payload carries what replay needs.
 
 import { NOW_MS } from "../db/sql";
+import { inRolloutSql } from "../demand";
 import { mergeStatements, type FactSet } from "../entitlements/facts";
 import { MOTN_ACTIONS } from "../motn/actions";
 import { selfRecord } from "./self-record";
 import {
-  bumpProjection, deleteInstallationRows, displaceLinks, monitoringOff, RANDOM_TOKEN,
+  bumpProjection, deleteInstallationRows, displaceLinks, endPending, monitoringOff, RANDOM_TOKEN,
 } from "./sql";
 
 export interface EffectContext {
@@ -86,13 +87,16 @@ export const CONFIG_KEYS = new Set([
   "motn_enabled", "tvmaze_enabled", "dispatch_enabled", "min_bundle_version", "motn_cycle_anchor_day",
   "provisional_cap", "apple_status_hourly", "apple_history_hourly", "verifications_hourly",
   "new_show_daily", "authenticated_hourly", "legacy_attestation_enabled",
+  "token_disabling_enabled", "push_daily_limit", "reminder_enabled", "reminder_lead_days", "reminder_gap_days",
 ]);
-const SWITCHES = new Set(["registration_enabled", "provisional_enabled", "push_enabled", "motn_enabled", "tvmaze_enabled", "dispatch_enabled",
+export const SWITCHES = new Set(["registration_enabled", "provisional_enabled", "push_enabled", "motn_enabled", "tvmaze_enabled", "dispatch_enabled",
   // Controls new registrations and upgrades only; existing legacy installations
   // keep their credentials and are suspended through owner requests if needed.
-  "legacy_attestation_enabled"]);
+  "legacy_attestation_enabled",
+  // The sender turns this off when too many tokens fail; only the owner turns it on (#27 §3.6).
+  "token_disabling_enabled", "reminder_enabled"]);
 const CAPS = new Set(["push_rollout_percent", "provisional_cap", "apple_status_hourly", "apple_history_hourly",
-  "verifications_hourly", "new_show_daily", "authenticated_hourly"]);
+  "verifications_hourly", "new_show_daily", "authenticated_hourly", "push_daily_limit"]);
 
 function versionCompare(a: string, b: string): number {
   const x = a.split(".").map((v) => Number.parseInt(v, 10) || 0);
@@ -224,6 +228,7 @@ export const CATALOG: Record<string, ActionDef> = {
       const value = s(p, "value");
       if (!CONFIG_KEYS.has(key)) throw new Error("config key not allowed");
       const out = [
+        ...pushEffects(c, key, value), // these compare with the old value
         c.db.prepare(
           `INSERT INTO config (key, value) SELECT ?1, ?2 WHERE ${c.where}
            ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
@@ -345,11 +350,14 @@ export const CATALOG: Record<string, ActionDef> = {
     effect(c, p) {
       const id = s(p, "installationId");
       const version = s(p, "tokenVersion");
+      // The same token registered again is a new registration, which an older
+      // failure must not touch (#27 §3.6).
+      const registration = s(p, "registrationId");
       return [
         c.db.prepare(
           `UPDATE apns_tokens SET disabled_version = token_version
-            WHERE installation_id = ? AND token_version = ? AND ${c.where}`,
-        ).bind(id, version),
+            WHERE installation_id = ? AND token_version = ? AND registration_id = ? AND ${c.where}`,
+        ).bind(id, version, registration),
         c.db.prepare(
           `UPDATE installations SET token_unusable_since = COALESCE(token_unusable_since, ${NOW_MS})
             WHERE id = ?1 AND EXISTS (SELECT 1 FROM apns_tokens WHERE installation_id = ?1 AND disabled_version = token_version)
@@ -388,6 +396,29 @@ export const CATALOG: Record<string, ActionDef> = {
   },
   ...MOTN_ACTIONS,
 };
+
+/** What the push switches do besides their value (#27 §2.3, §3.6). */
+function pushEffects(c: EffectContext, key: string, value: string): D1PreparedStatement[] {
+  const readiness = (who: string) => c.db.prepare(
+    `UPDATE installations SET readiness_push_due_at = ${NOW_MS}
+      WHERE id IN (SELECT installation_id FROM apns_tokens) AND ${who} AND ${c.where}`);
+  const now = `(SELECT value FROM config WHERE key = '${key}')`;
+  if (key === "push_enabled" && value === "1") {
+    return [c.db.prepare(
+      `UPDATE config SET value = CAST(${NOW_MS} AS TEXT) WHERE key = 'push_enabled_since' AND COALESCE(${now}, '0') <> '1' AND ${c.where}`)];
+  }
+  if (key === "push_enabled") return [readiness(`${now} = '1'`), endPending(c.db, c.where, "push_off")];
+  if (key === "push_rollout_percent") {
+    const percent = Number(value);
+    if (!(percent >= 0 && percent <= 100)) throw new Error("push_rollout_percent must be 0 to 100");
+    return [readiness(`${inRolloutSql("id")} AND NOT ${inRolloutSql("id", String(percent))}`)];
+  }
+  if (key === "token_disabling_enabled" && value === "1") {
+    return [c.db.prepare(`UPDATE push_state SET recent = '', disabling_stopped_at = NULL WHERE ${c.where}`), c.db.prepare(
+      `UPDATE alerts SET state = 'resolved', resolved_at = ${NOW_MS} WHERE state = 'open' AND key = 'push_token_disabling_stopped' AND ${c.where}`)];
+  }
+  return [];
+}
 
 function displaceLinksIf(c: EffectContext, id: string, condition: string, gen: number): D1PreparedStatement[] {
   return [

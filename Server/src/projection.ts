@@ -11,6 +11,7 @@ import { NOW_MS } from "./db/sql";
 import type { Env } from "./env";
 import { admissionStatements, eligibleSql, PENDING_LINK_TTL_MS } from "./entitlements/links";
 import { computePlan, GRACE_MS, statusConfirmedExpiry, type PlanResult } from "./entitlements/plan";
+import { RANDOM_TOKEN } from "./security/sql";
 
 export const FREE_LIMIT = 3; // WatchlistLimitPolicy
 const ALL_BUT_DELETED = ["active", "provisional", "reset", "suspended", "quarantined"] as const;
@@ -127,11 +128,17 @@ export async function projectInstallation(
                 monitored_since = CASE WHEN show_id NOT IN (SELECT value FROM json_each(?2)) THEN NULL
                                        WHEN effective_monitoring = 1 AND monitored_since IS NOT NULL THEN monitored_since
                                        ELSE ${NOW_MS} END,
+                monitoring_id = CASE WHEN show_id NOT IN (SELECT value FROM json_each(?2)) THEN NULL
+                                     WHEN effective_monitoring = 1 AND monitored_since IS NOT NULL AND monitoring_id IS NOT NULL THEN monitoring_id
+                                     ELSE ${RANDOM_TOKEN} END,
+                tracking_id = COALESCE(tracking_id, ${RANDOM_TOKEN}),
                 eligible = CASE WHEN show_id IN (SELECT value FROM json_each(?3)) THEN 1 ELSE 0 END,
                 effective_monitoring = CASE WHEN show_id IN (SELECT value FROM json_each(?2)) THEN 1 ELSE 0 END
           WHERE installation_id = ?1
             AND (effective_monitoring <> CASE WHEN show_id IN (SELECT value FROM json_each(?2)) THEN 1 ELSE 0 END
-              OR eligible <> CASE WHEN show_id IN (SELECT value FROM json_each(?3)) THEN 1 ELSE 0 END)
+              OR eligible <> CASE WHEN show_id IN (SELECT value FROM json_each(?3)) THEN 1 ELSE 0 END
+              -- Written by a build before #27 while it was being replaced.
+              OR tracking_id IS NULL OR (monitoring_id IS NULL AND show_id IN (SELECT value FROM json_each(?2))))
             AND ${g.where}`,
       ).bind(installationId, JSON.stringify(on), JSON.stringify(eligibleIds)),
       db.prepare(

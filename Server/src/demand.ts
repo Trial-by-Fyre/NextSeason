@@ -8,6 +8,12 @@ import { NOW_MS } from "./db/sql";
 export const LIVE = `(i.status = 'active' OR (i.status = 'provisional' AND i.provisional_expires_at > ${NOW_MS}
   AND (SELECT value FROM config WHERE key = 'provisional_enabled') = '1'))`;
 
+/** True for a fixed share of installations, chosen by their random ID, so
+ *  raising `push_rollout_percent` only adds people (#27 §2.3). */
+export const inRolloutSql = (id: string, percent = `(SELECT CAST(value AS REAL) FROM config WHERE key = 'push_rollout_percent')`) =>
+  `(((${[1, 2, 3, 4].map((n) => `(instr('0123456789abcdef', substr(${id}, ${n}, 1)) - 1) * ${16 ** (4 - n)}`).join(" + ")}) * 100.0 / 65536) < ${percent})`;
+export const inRollout = (id: string, percent: number) => Number.parseInt(id.slice(0, 4), 16) * 100 / 65536 < percent;
+
 /** Valid or new shows somebody monitors, and invalid ones somebody would
  *  monitor were they valid (their weekly recheck). `showId` is a SQL expression. */
 export const wantedSql = (showId: string) => `EXISTS (
@@ -22,7 +28,7 @@ export const normalSql = (showId: string) => `EXISTS (
    WHERE a.show_id = ${showId} AND a.effective_monitoring = 1 AND i.status = 'active')`;
 
 /** A random ID in the UUID shape sqlId() accepts, one per row. */
-const ROW_UUID = `lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-' || hex(randomblob(2)) || '-' ||
+export const ROW_UUID = `lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-' || hex(randomblob(2)) || '-' ||
   hex(randomblob(2)) || '-' || hex(randomblob(6)))`;
 
 export const DETAIL_KIND = "tvmaze_detail";

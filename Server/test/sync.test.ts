@@ -155,9 +155,10 @@ describe("Watchlist PUT", () => {
     await c.call("PUT", "/v1/watchlist", { device: d, body: watchlist(1, [1], { country: "US" }) });
     await db().prepare(`INSERT INTO events (event_key, show_id, kind, country, payload_json, detected_at, created_guard) VALUES ('e1', 1, 'availability', 'US', '{}', 0, 'g')`).run();
     const seq = (await db().prepare(`SELECT seq FROM events`).first<{ seq: number }>())!.seq;
-    await db().prepare(`INSERT INTO deliveries (id, installation_id, event_seq, state, created_at, updated_at) VALUES ('dl1', ?, ?, 'pending', 0, 0)`).bind(d.installationId, seq).run();
+    await db().prepare(`INSERT INTO deliveries (id, installation_id, alert_key, event_seq, show_id, kind, country, tracking_id, state, due_at, expires_at, created_at, updated_at)
+      VALUES ('dl1', ?, 'e:1', ?, 1, 'season_available', 'US', 't', 'pending', 0, 0, 0, 0)`).bind(d.installationId, seq).run();
     expect((await c.call("PUT", "/v1/watchlist", { device: d, body: watchlist(2, [1], { country: "DE" }) })).status).toBe(200);
-    expect(await count(`SELECT COUNT(*) FROM deliveries WHERE id = 'dl1' AND state = 'suppressed'`)).toBe(1);
+    expect(await count(`SELECT COUNT(*) FROM deliveries WHERE id = 'dl1' AND state = 'suppressed' AND reason = 'country_changed'`)).toBe(1);
   });
 });
 

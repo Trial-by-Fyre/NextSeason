@@ -1,0 +1,55 @@
+// The push Worker (#27 §2.1), one per backend. It sends the alerts and is the
+// only holder of the APNs key (secrets APNS_KEY_ID and APNS_PRIVATE_KEY). It has
+// no public address, only a cron trigger, and uses the same databases as the
+// public Worker, so its database IDs must match wrangler.jsonc. Deploy all three
+// Workers together. The CPU limit is provisional until the hosted run (V-1).
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "nextseason-dev-push",
+  "main": "src/push.ts",
+  "compatibility_date": "2026-12-19",
+  "compatibility_flags": ["fetch_redirect_error", "nodejs_compat"],
+  "limits": { "cpu_ms": 10000 },
+  "workers_dev": false,
+  "preview_urls": false,
+  // No traces: they would record each request's URL, and APNs URLs contain device tokens.
+  "observability": { "enabled": true, "traces": { "enabled": false } },
+  "vars": { "BACKEND": "dev", "BUNDLE_ID": "com.TrialByFyre.NextSeason", "TEAM_ID": "JTVUXCB28U" },
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "nextseason-dev-main",
+      "database_id": "00000000-0000-4000-8000-000000000241",
+      "migrations_dir": "migrations/main" },
+    { "binding": "JOURNAL", "database_name": "nextseason-dev-journal",
+      "database_id": "00000000-0000-4000-8000-000000000242",
+      "migrations_dir": "migrations/journal" }
+  ],
+  "env": {
+    "beta": {
+      "name": "nextseason-beta-push",
+      "vars": { "BACKEND": "beta", "BUNDLE_ID": "com.TrialByFyre.NextSeason", "TEAM_ID": "JTVUXCB28U" },
+      "triggers": { "crons": ["* * * * *"] },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "nextseason-beta-main",
+          "database_id": "00000000-0000-4000-8000-000000000243",
+          "migrations_dir": "migrations/main" },
+        { "binding": "JOURNAL", "database_name": "nextseason-beta-journal",
+          "database_id": "00000000-0000-4000-8000-000000000244",
+          "migrations_dir": "migrations/journal" }
+      ]
+    },
+    "prod": {
+      "name": "nextseason-prod-push",
+      "vars": { "BACKEND": "prod", "BUNDLE_ID": "com.TrialByFyre.NextSeason", "TEAM_ID": "JTVUXCB28U" },
+      "triggers": { "crons": ["* * * * *"] },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "nextseason-prod-main",
+          "database_id": "00000000-0000-4000-8000-000000000245",
+          "migrations_dir": "migrations/main" },
+        { "binding": "JOURNAL", "database_name": "nextseason-prod-journal",
+          "database_id": "00000000-0000-4000-8000-000000000246",
+          "migrations_dir": "migrations/journal" }
+      ]
+    }
+  }
+}

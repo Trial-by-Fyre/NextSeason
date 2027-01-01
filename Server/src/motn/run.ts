@@ -50,7 +50,7 @@ interface ShowRow {
   due_at: number | null; asked_at: number | null; attempts: number; unanswered: number; backoff_until: number | null; validated: number | null;
   newest_follower: number | null; normal: number | null;
 }
-interface Loaded { tv: ShowSnapshot; revision: number; stored: Stored | null; seq: number | null; demand: Set<string>; monitoredSince: number | null; provisional: boolean }
+interface Loaded { tv: ShowSnapshot; revision: number; stored: Stored | null; seq: number | null; validated: number | null; demand: Set<string>; monitoredSince: number | null; provisional: boolean }
 
 export async function runMotn(
   dbs: { db: D1Database; journal: D1Database }, ctx: WriteContext, flags: Flags, key: string | undefined, deps: MotnDeps = defaultMotnDeps,
@@ -161,9 +161,9 @@ class Run {
   }
 
   private async load(showId: number): Promise<Loaded | null> {
-    const rows = await readAll<{ provider: string; snapshot_json: string; classifier_json: string; revision: number; write_seq: number }>(
+    const rows = await readAll<{ provider: string; snapshot_json: string; classifier_json: string; revision: number; write_seq: number; last_validated_at: number | null }>(
       this.ctx, this.db.prepare(
-        `SELECT provider, snapshot_json, classifier_json, revision, write_seq FROM provider_snapshots WHERE show_id = ? AND scope = ''`,
+        `SELECT provider, snapshot_json, classifier_json, revision, write_seq, last_validated_at FROM provider_snapshots WHERE show_id = ? AND scope = ''`,
       ).bind(showId));
     const tv = rows.find((r) => r.provider === "tvmaze");
     if (!tv) return null;
@@ -175,7 +175,7 @@ class Run {
     ).bind(showId));
     const since = people.flatMap((p) => (p.since === null ? [] : [p.since]));
     return {
-      tv: JSON.parse(tv.snapshot_json) as ShowSnapshot, revision: tv.revision, seq: own?.write_seq ?? null,
+      tv: JSON.parse(tv.snapshot_json) as ShowSnapshot, revision: tv.revision, seq: own?.write_seq ?? null, validated: own?.last_validated_at ?? null,
       stored: own ? { snapshot: JSON.parse(own.snapshot_json) as MotnSnapshot, state: JSON.parse(own.classifier_json) as MotnState } : null,
       demand: new Set(people.flatMap((p) => (p.country ? [p.country] : []))),
       monitoredSince: since.length ? Math.min(...since) : null,
@@ -398,7 +398,7 @@ class Run {
 
     const now = this.deps.now();
     const result = classify({
-      showId, tv: loaded.tv, reply, stored: loaded.stored, now, monitoredSince: loaded.monitoredSince, activatedAt: this.activatedAt,
+      showId, tv: loaded.tv, reply, stored: loaded.stored, previousCheckAt: loaded.validated, now, monitoredSince: loaded.monitoredSince, activatedAt: this.activatedAt,
       demand: loaded.demand, services: this.services, aliases: this.aliases, listOutdated,
     });
     const next: Stored = { snapshot: result.snapshot, state: result.state };
@@ -505,7 +505,7 @@ class Run {
     const result = await this.call("normal", `EXISTS (SELECT 1 FROM motn_shows m WHERE ${askableSql("m.show_id")})`, () => fetchServices(this.deps.fetcher, this.key));
     if ("refused" in result) return false;
     const current = [...this.services.seen.values()].filter((s) => s.last === this.services.fetchedAt).length;
-    const rows = result.ok ? Object.entries(result.value).flatMap(([country, list]) => [...new Set(list)].map((s) => [country, s])) : [];
+    const rows = result.ok ? Object.entries(result.value).flatMap(([country, list]) => [...new Map(list.map((s) => [s.id, s.name]))].map(([id, name]) => [country, id, name])) : [];
     if (!result.ok || rows.length * 2 < current) {
       // Half the services gone at once is a broken reply, not the market.
       log("motn_services_failed", { code: result.ok ? "too_short" : result.code });
@@ -513,9 +513,9 @@ class Run {
       return !this.stopped && (result.ok || result.scope === "show");
     }
     await guardedBatch(this.db, this.ctx, (g) => [this.db.prepare(
-      `INSERT INTO motn_services (country, service, first_seen_at, last_seen_at)
-       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), ?2, ?2 FROM json_each(?1) WHERE ${g.where}
-       ON CONFLICT (country, service) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+      `INSERT INTO motn_services (country, service, name, first_seen_at, last_seen_at)
+       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), ?2, ?2 FROM json_each(?1) WHERE ${g.where}
+       ON CONFLICT (country, service) DO UPDATE SET last_seen_at = excluded.last_seen_at, name = COALESCE(excluded.name, name)`,
     ).bind(JSON.stringify(rows), now)]);
     this.services = await this.loadServices();
     return !this.stopped;

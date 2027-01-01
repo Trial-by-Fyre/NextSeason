@@ -387,7 +387,7 @@ describe("limits (P3-72, P3-78)", () => {
     expect(await limits(700, 800, 80)).toBe("refused: limits_out_of_order");
     expect(await limits(1000, 12, 1)).toBe("done");
     expect([await spend("provisional"), await spend("provisional"), await spend(), await spend()]).toEqual(["spent", "provisional_exhausted", "spent", "quota_exhausted"]);
-    await setFlag("schema_version", "4");
+    await setFlag("schema_version", "5");
     expect(motnPolicy(await getFlags(db()))).toMatchObject({ hardLimit: 1000, planningLimit: 12, provisionalLimit: 1 });
   });
 });

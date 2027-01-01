@@ -434,6 +434,7 @@ describe("registration", () => {
 
 it("retention removes only finished old alerts, and keeps their count (P4-67)", async () => {
   await many(5);
+  await setShow(1, [[1, "2020-01-01"], [2, null]]);
   const old = Date.now() - 91 * DAY;
   const ids = (await db().prepare(`SELECT id FROM deliveries`).all<{ id: string }>()).results.map((r) => r.id);
   const set = (i: number, state: string, at: number) => db().prepare(`UPDATE deliveries SET state = ?, updated_at = ?, created_at = ? WHERE id = ?`).bind(state, at, at, ids[i]);

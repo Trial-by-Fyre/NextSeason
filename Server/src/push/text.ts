@@ -90,6 +90,7 @@ export function messageFor(m: MessageInput): Message {
       if (minutes === null && isDateEverywhere(m.country, premiere!.date, now)) return text(`Season ${season} premieres today, ${date},${on}!`.replace(",!", "!"));
       return text(`Season ${season} premieres ${when}.`);
     }
+    case "season_reminder": return text(`Reminder: Season ${season} premieres ${date}${on}.`);
     case "season_airing": return text(`Season ${season} premiered ${date}${on}.`);
     case "series_ended": return text("This series has ended.");
     case "season_available": return text(`Season ${season} is now available: ${offersText(m.offers, m.names)}.`);

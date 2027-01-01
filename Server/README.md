@@ -32,6 +32,8 @@ The free plan is one account with 1,000 units a month, so **only one backend hol
 Alerts are sent by a third Worker per backend, `src/push.ts` with `wrangler.push.jsonc`. It runs every minute, has no public address and is the only holder of the APNs key (secrets `APNS_KEY_ID`, `APNS_PRIVATE_KEY`). Before each alert it checks once more that the person should still get it and that it is still true. All three Workers are deployed together, because a build that doesn't know the database's schema stops.
 
 - **Switches**, all set with `security-op.sh config-set`: `push_enabled` (off by default), `push_rollout_percent` (0 by default) and `push_daily_limit` (20 alerts per installation in 24 hours; premiere alerts are always sent). Turning push off ends waiting alerts, and news from before it was turned on is never pushed. `dispatch_enabled` pauses sending and keeps the alerts.
+- **Reminders** go out at 17:00 UTC seven days before a premiere, to people last told of its date at least 21 days earlier, once per season. `reminder_enabled` turns them off; `reminder_lead_days` and `reminder_gap_days` set the two periods. A change applies to dates announced from then on, and a longer lead drops reminders that would already have been due.
+- **Readiness pushes** are silent background pushes, at most one in six hours, telling the app to check whether its local alerts are needed again. They are also sent while push is off.
 - **Apple's answers:** "accepted" means accepted by Apple, never shown on a phone. Without a clear answer an alert is tried once more, so a rare duplicate is possible.
 - **A token is disabled** only if Apple says so and the same key, host and topic work for another installation. If more than 10 of the last 200 answers are bad tokens, or 20 in a row, disabling stops (alert `push_token_disabling_stopped`) while sending continues. Find the cause, then set `token_disabling_enabled` to 1.
 - **If Apple refuses our key, team or topic** (alert `push_configuration`), all sending stops, nothing is lost, and it goes on by itself once the setup is right.
@@ -56,7 +58,7 @@ Alerts are sent by a third Worker per backend, `src/push.ts` with `wrangler.push
 | `src/provider.ts`, `src/tvmaze` | The provider Worker: TVMaze client, season rules, event classification and the runner |
 | `src/motn` | MotN: reading large replies (`frame`, `client`), season matching (`match`), availability rules (`classify`), pacing (`plan`, `quota`), the runner (`run`) and owner actions (`actions`) |
 | `src/demand.ts`, `src/breaker.ts` | Which shows need watching; one runner per provider and its outage breaker |
-| `src/push.ts`, `src/push` | Alerts: recipients (`fanout`), the check before sending (`rules`), wording (`text`, `zones`), Apple's service (`apns`), the sender (`run`) and what an answer changes (`outcome`) |
+| `src/push.ts`, `src/push` | Alerts: recipients (`fanout`), the check before sending (`rules`), wording (`text`, `zones`), Apple's service (`apns`), the seven-day reminder (`reminder`), the sender (`run`) and what an answer changes (`outcome`) |
 | `src/lifecycle.ts` | Provisional expiry, orphan purge, Phase 2 retention |
 | `scripts/restore` | Owner-run restore runbook. The tests execute the same SQL files. |
 | `scripts/ops/security-op.sh` | Owner security operations (suspend, reset, claims, `config-set`, …), executed by the Worker as journaled owner requests |

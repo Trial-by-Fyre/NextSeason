@@ -246,6 +246,10 @@ describe("schema (design §9)", () => {
       ["deliveries purge", `SELECT id FROM deliveries WHERE state IN ('apns_accepted','apns_ambiguous','apns_rejected','expired','suppressed') AND updated_at < 0 LIMIT 500`],
       ["deliveries due", `SELECT id FROM deliveries WHERE state = 'pending' AND due_at <= 0 ORDER BY premiere DESC, due_at LIMIT 50`],
       ["deliveries expiry", `SELECT id FROM deliveries WHERE state = 'pending' AND premiere = 0 AND expires_at <= 0`],
+      ["reminders due", `SELECT season FROM season_push_history WHERE reminder_at <= 0`],
+      ["reminders open", `SELECT season FROM season_push_history WHERE reminding IS NOT NULL`],
+      ["reminders by season", `SELECT season FROM season_push_history WHERE show_id = 1 AND season = 1`],
+      ["readiness due", `SELECT id FROM installations WHERE readiness_push_due_at <= 0`],
       ["deliveries recovery", `SELECT id FROM deliveries WHERE state = 'submitting' AND claimed_at < 0`],
       ["attempts purge", `SELECT id FROM delivery_attempts WHERE started_at < 0 LIMIT 500`],
       ["journal pending", `SELECT seq FROM journal WHERE outcome = 'pending' AND deadline + 1 < 0`],
@@ -254,7 +258,7 @@ describe("schema (design §9)", () => {
       const database = name.startsWith("journal") ? env.JOURNAL : env.DB;
       const plan = await database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all<{ detail: string }>();
       const details = plan.results.map((r) => r.detail).join(" | ");
-      expect(details, name).not.toMatch(/(^|\| )SCAN (outbox|work_items|quota_reservations|events|deliveries|delivery_attempts|journal|security_ops|counters)\b(?! USING)/m);
+      expect(details, name).not.toMatch(/(^|\| )SCAN (outbox|work_items|quota_reservations|events|deliveries|delivery_attempts|journal|security_ops|counters|season_push_history|installations)\b(?! USING)/m);
       expect(details, name).toMatch(/USING (COVERING )?INDEX|PRIMARY KEY|INTEGER PRIMARY KEY/);
     }
   });

@@ -7,6 +7,7 @@
 
 import { NOW_MS } from "../db/sql";
 import type { Answer } from "./apns";
+import { dateTold, reminded } from "./reminder";
 import { DATE_KINDS } from "./rules";
 
 const MINUTE = 60_000;
@@ -65,7 +66,7 @@ export function outcomeStatements(db: D1Database, where: string, t: Try, outcome
          date_alert_at = CASE WHEN last_seq = excluded.last_seq THEN date_alert_at ELSE COALESCE(excluded.date_alert_at, date_alert_at) END,
          last_seq = excluded.last_seq
        WHERE excluded.last_seq >= last_seq`,
-    ).bind(...ids, outcome.is === "accepted" ? 1 : 0));
+    ).bind(...ids, outcome.is === "accepted" ? 1 : 0), dateTold(db, where, t.deliveryId, inKinds), reminded(db, where, ...ids, applies));
   }
   out.push(db.prepare(
     `UPDATE delivery_attempts SET outcome = ${word.replaceAll("?3", "?5").replaceAll("?4", "?6")}, finished_at = ${NOW_MS}, status_code = ?3, reason = ?4

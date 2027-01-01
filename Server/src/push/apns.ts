@@ -70,24 +70,28 @@ export async function openToken(k: Keys, sealed: string, issuedAt: number): Prom
 export interface Push {
   apnsId: string;
   deviceToken: string;
-  collapseId: string;
+  /** Without one it is a background push, which shows nothing. */
+  collapseId: string | null;
   expiresAt: number;
   payload: string;
 }
 
 /** The notification's JSON, never over Apple's limit: the longer of title and
  *  body is shortened, by whole characters, until it fits. */
-export function payloadFor(message: Message, showID: number, event: { epoch: number; seq: number }): string {
+export function payloadFor(message: Message, showID: number, event: { epoch: number; seq: number } | null): string {
   const alert = { title: message.title, body: message.body };
   const size = (text: string) => bytes(JSON.stringify(text)).length;
   for (;;) {
-    const json = JSON.stringify({ aps: { alert, sound: "default" }, showID, event });
+    const json = JSON.stringify({ aps: { alert, sound: "default" }, showID, ...(event ? { event } : {}) });
     if (bytes(json).length <= MAX_PAYLOAD) return json;
     const longer = size(alert.title) >= size(alert.body) ? "title" : "body";
     const all = [...new Intl.Segmenter("en").segment(alert[longer])].map((s) => s.segment);
     alert[longer] = all.slice(0, Math.floor(all.length * 0.8)).join("");
   }
 }
+
+/** Wakes the app so that it checks its readiness again (§6). */
+export const READINESS_PAYLOAD = JSON.stringify({ aps: { "content-available": 1 }, readiness: true });
 
 /** Shared by everything that replaces an older notification on screen (§3.9). */
 export async function collapseId(d: { kind: string; show_id: number; season: number | null; alert_key: string }, eventKey: string): Promise<string> {
@@ -123,8 +127,8 @@ export async function send(fetcher: Fetcher, k: Keys, providerToken: string, pus
       method: "POST", redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
       headers: {
         authorization: `bearer ${providerToken}`, "content-type": "application/json",
-        "apns-topic": k.topic, "apns-push-type": "alert", "apns-priority": "10", "apns-id": push.apnsId,
-        "apns-expiration": String(Math.floor(push.expiresAt / 1000)), "apns-collapse-id": push.collapseId,
+        "apns-topic": k.topic, "apns-push-type": push.collapseId === null ? "background" : "alert", "apns-priority": push.collapseId === null ? "5" : "10", "apns-id": push.apnsId,
+        "apns-expiration": String(Math.floor(push.expiresAt / 1000)), ...(push.collapseId === null ? {} : { "apns-collapse-id": push.collapseId }),
       },
       body: push.payload,
     });

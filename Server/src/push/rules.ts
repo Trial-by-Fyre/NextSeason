@@ -6,6 +6,7 @@ import { effectivePlan } from "../entitlements/plan";
 import { eligibleShows } from "../projection";
 import { alertClose, alertDue } from "../tvmaze/classify";
 import { HOUR, premiereOf, type Premiere, type ShowSnapshot } from "../tvmaze/seasons";
+import { FRESH_FOR, LATE_LIMIT, REMINDER } from "./reminder";
 import { type Message, messageFor } from "./text";
 
 export { alertClose };
@@ -34,7 +35,7 @@ const AVAILABILITY = ["season_available", "season_new_option", "season_returned"
 
 export interface DeliveryRow {
   id: string; installation_id: string; alert_key: string; event_seq: number | null; show_id: number; season: number | null;
-  kind: string; country: string | null; tracking_id: string; premiere: number; due_at: number; expires_at: number;
+  kind: string; country: string | null; tracking_id: string; premiere: number; premiere_date: string | null; due_at: number; expires_at: number;
   attempts: number; ambiguous: number; refusals: number; counted_at: number | null; created_at: number;
 }
 
@@ -42,7 +43,8 @@ export interface DeliveryRow {
 export interface Facts {
   now: number;
   delivery: DeliveryRow;
-  settings: { pushEnabled: boolean; pushSince: number; restoredAt: number; dailyLimit: number; provisionalEnabled: boolean };
+  settings: { pushEnabled: boolean; pushSince: number; restoredAt: number; dailyLimit: number; provisionalEnabled: boolean;
+    remindersEnabled: boolean; reminderGapMs: number };
   installation: {
     status: string; generation: number; country: string | null; country_changed_at: number | null;
     provisional_expires_at: number | null; projection_token: string | null; in_rollout: number;
@@ -53,13 +55,15 @@ export interface Facts {
   plan: Omit<PlanInputs, "now">;
   /** The event, or the group's alerting members, in order. */
   events: { seq: number; detectedAt: number; payload: EventPayload }[];
-  tv: { snapshot: ShowSnapshot; seq: number } | null;
+  tv: { snapshot: ShowSnapshot; seq: number; validatedAt: number | null } | null;
   /** This season's stored offers in this country; null if MotN has none for the season. */
   motn: { offers: string[] | null; matched: boolean; seq: number } | null;
   /** Approved renames that apply in this country. */
   aliases: { old: string; new: string }[];
   serviceNames: Map<string, string>;
-  history: { last_date: string | null; last_certain: number } | null;
+  history: { last_date: string | null; last_certain: number; date_alert_at: number | null; reminding: string | null; reminded_by: string | null;
+    /** A date alert of the season is still to be created or sent. */
+    alert_waiting: number } | null;
   /** Other alerts of this installation counted in the last 24 hours. */
   alertsToday: number;
   /** Alerts about this season's premiere, with the date each was about. */
@@ -67,7 +71,7 @@ export interface Facts {
 }
 
 export type Decision =
-  | { do: "send"; message: Message; seq: number; expiresAt: number; validUntil: number | null }
+  | { do: "send"; message: Message; seq: number | null; expiresAt: number; validUntil: number | null }
   | { do: "end"; state: "suppressed" | "expired"; reason: string }
   | { do: "wait"; until: number; expiresAt: number };
 
@@ -87,6 +91,7 @@ export function decide(f: Facts): Decision {
   const plan = effectivePlan({ ...f.plan, now });
   if (!eligibleShows(f.associations, plan.plan === "plus").includes(d.show_id) || own.validation === "invalid") return drop("not_eligible");
   if (own.monitored_since === null || own.monitoring_id === null) return drop("not_monitored");
+  if (d.kind === REMINDER) return decideReminder(f, plan.validUntil);
   const events = f.events.filter((e) => e.payload.newsSince >= own.monitored_since! && e.detectedAt >= settings.pushSince);
   const event = events[0];
   if (!event) return drop("not_news");
@@ -164,6 +169,33 @@ export function decide(f: Facts): Decision {
   return {
     do: "send", seq: event.seq, expiresAt, validUntil: plan.validUntil,
     message: messageFor({ kind: d.kind, show, season: d.season, seasons, premiere, offers, names: f.serviceNames, country: i.country, now }),
+  };
+}
+
+/** The rest for a reminder, which has no event (§4). */
+function decideReminder(f: Facts, validUntil: number | null): Decision {
+  const { now, delivery: d, settings, tv, history } = f;
+  const drop = (reason: string): Decision => ({ do: "end", state: "suppressed", reason });
+  if (!settings.remindersEnabled) return drop("reminders_off");
+  if (!f.token?.usable) return drop("no_token");
+  const premiere = tv ? premiereOf(tv.snapshot, d.season!) : null;
+  if (!premiere || premiere.date !== d.premiere_date) return drop("superseded");
+  // Somewhere the premiere can be before midnight UTC.
+  const expiresAt = Math.min(d.expires_at, premiere.at ?? d.expires_at);
+  if (now >= expiresAt) return { do: "end", state: "expired", reason: "expired" };
+  // Its own unclear try counts as the reminder, and still gets its extra try.
+  if (!history || (history.reminding !== d.id && history.reminded_by !== d.id)) return drop("already_told");
+  if (history.alert_waiting) return { do: "wait", until: now + 5 * MINUTE, expiresAt };
+  if (history.date_alert_at === null || now - history.date_alert_at < settings.reminderGapMs) return drop("already_told");
+  if (d.created_at < settings.pushSince) return drop("push_off");
+  if (d.created_at < settings.restoredAt) return drop("before_restore");
+  if ((tv!.validatedAt ?? 0) <= now - FRESH_FOR) {
+    return now - d.created_at > LATE_LIMIT ? drop("stale") : { do: "wait", until: now + 15 * MINUTE, expiresAt };
+  }
+  if (d.counted_at === null && f.alertsToday >= settings.dailyLimit) return drop("daily_limit");
+  return {
+    do: "send", seq: null, expiresAt, validUntil,
+    message: messageFor({ kind: d.kind, show: tv!.snapshot, season: d.season, seasons: [], premiere, offers: [], names: f.serviceNames, country: null, now }),
   };
 }
 

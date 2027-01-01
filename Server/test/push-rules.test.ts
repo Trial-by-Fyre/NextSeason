@@ -12,27 +12,28 @@ const DAY = 24 * HOUR;
 const NOW = Date.parse("2027-01-10T12:00:00Z");
 const PREMIERE = Date.parse("2027-01-21T02:00:00Z"); // January 20, 9 PM in New York
 
-type Change = Omit<Partial<Facts>, "delivery" | "settings" | "installation"> & {
+type Change = Omit<Partial<Facts>, "delivery" | "settings" | "installation" | "history"> & {
+  history?: Partial<NonNullable<Facts["history"]>>;
   delivery?: Partial<Facts["delivery"]>; settings?: Partial<Facts["settings"]>; installation?: Partial<NonNullable<Facts["installation"]>>;
   payload?: Record<string, unknown>; seasons?: Parameters<typeof snapshot>[0];
 };
 function facts(kind: string, c: Change = {}): Facts {
-  const { payload, seasons, delivery, settings, installation, ...rest } = c;
+  const { payload, seasons, delivery, settings, installation, history, ...rest } = c;
   const now = c.now ?? NOW;
   return {
     now,
     delivery: {
       id: "d", installation_id: "i", alert_key: "e:1", event_seq: 1, show_id: 1, season: kind === "series_ended" ? null : 2, kind, country: null, tracking_id: "t",
-      premiere: kind === "season_premiering" ? 1 : 0, due_at: 0, expires_at: now + 20 * DAY, attempts: 0, ambiguous: 0, refusals: 0, counted_at: null, created_at: 0, ...delivery,
+      premiere: kind === "season_premiering" ? 1 : 0, premiere_date: null, due_at: 0, expires_at: now + 20 * DAY, attempts: 0, ambiguous: 0, refusals: 0, counted_at: null, created_at: 0, ...delivery,
     },
-    settings: { pushEnabled: true, pushSince: 0, restoredAt: 0, dailyLimit: 20, provisionalEnabled: false, ...settings },
+    settings: { pushEnabled: true, pushSince: 0, restoredAt: 0, dailyLimit: 20, provisionalEnabled: false, remindersEnabled: true, reminderGapMs: 21 * DAY, ...settings },
     installation: { status: "active", generation: 1, country: "US", country_changed_at: 0, provisional_expires_at: null, projection_token: "p", in_rollout: 1, ...installation },
     token: { token: "aa", version: "v", registration: "r", registeredAt: 0, usable: true, failing: null },
     associations: [{ show_id: 1, state: "active", added_at: 1, validation: "valid", tracking_id: "t", monitoring_id: "m", monitored_since: 1 }],
     plan: { links: [], subscriptions: new Map(), approvedClaims: new Set(), restoreRefreshUntil: 0 } as unknown as Facts["plan"],
     events: [{ seq: 1, detectedAt: now - MINUTE, payload: { alert: true, newsSince: now - HOUR, season: 2, premiereDate: null, premiereAt: null, showName: "The Show", ...payload } }],
-    tv: { snapshot: snapshot(seasons ?? [[1, "2020-01-01"], [2, null]]), seq: 1 },
-    motn: null, aliases: [], serviceNames: new Map([["netflix", "Netflix"], ["max", "HBO Max"]]), history: null, alertsToday: 0, premiereAlerts: [],
+    tv: { snapshot: snapshot(seasons ?? [[1, "2020-01-01"], [2, null]]), seq: 1, validatedAt: now },
+    motn: null, aliases: [], serviceNames: new Map([["netflix", "Netflix"], ["max", "HBO Max"]]), history: history ? { last_date: null, last_certain: 0, date_alert_at: null, reminding: null, reminded_by: null, alert_waiting: 0, ...history } : null, alertsToday: 0, premiereAlerts: [],
     ...rest,
   };
 }
@@ -107,7 +108,7 @@ describe("is it still true?", () => {
   });
 
   it("the end, only if it still is one", () => {
-    const ended = { tv: { snapshot: snapshot([[1, "2020-01-01"]], { status: "Ended", derived: { kind: "ended" } }), seq: 1 } };
+    const ended = { tv: { snapshot: snapshot([[1, "2020-01-01"]], { status: "Ended", derived: { kind: "ended" } }), seq: 1, validatedAt: NOW } };
     expect(said("series_ended", ended)).toBe("This series has ended.");
     expect(said("series_ended")).toBe("suppressed:superseded");
   });
@@ -181,7 +182,7 @@ describe("text", () => {
       .toBe("Season 2 premieres January 20 on HBO.");
   });
   it("without the broadcaster's time zone gives the date, never just \"in two hours\"", () => {
-    const tv = (broadcaster: object | null) => ({ tv: { snapshot: snapshot([[2, "2027-01-20", PREMIERE]], { broadcaster: broadcaster as never }), seq: 1 } });
+    const tv = (broadcaster: object | null) => ({ tv: { snapshot: snapshot([[2, "2027-01-20", PREMIERE]], { broadcaster: broadcaster as never }), seq: 1, validatedAt: NOW } });
     const text = (b: object | null) => said("season_premiering", { ...dated, now: PREMIERE - 2 * HOUR, ...tv(b) });
     expect(text({ kind: "web", id: 1, name: "Netflix", country: null, timezone: null })).toBe("Season 2 premieres January 20 on Netflix.");
     expect(text({ kind: "web", id: 1, name: "Netflix", country: null, timezone: "Mars/Base" })).toBe("Season 2 premieres January 20 on Netflix.");

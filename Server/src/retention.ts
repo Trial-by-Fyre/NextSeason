@@ -3,6 +3,7 @@
 
 import { guardedBatch, type WriteContext } from "./db/guarded";
 import { NOW_MS } from "./db/sql";
+import { storedDate } from "./push/reminder";
 
 const DAY = 24 * 60 * 60 * 1000;
 export const PURGE_BATCH = 500;
@@ -43,13 +44,16 @@ export const RULES: Rule[] = [
     ],
   },
   {
-    // What people were told about a season, until 60 days after its premiere.
+    // What people were told about a season, until 60 days after its premiere. The
+    // stored date counts too: a premiere can move without anyone being told, and
+    // the season must still bring only one reminder.
     name: "season_push_history",
     statements: (db, where) => [
       db.prepare(
         `DELETE FROM season_push_history WHERE (installation_id, show_id, season) IN (
            SELECT installation_id, show_id, season FROM season_push_history
-            WHERE last_date < date(${NOW_MS} / 1000 - ${60 * 86400}, 'unixepoch') LIMIT ${PURGE_BATCH}) AND ${where}`,
+            WHERE last_date < date(${NOW_MS} / 1000 - ${60 * 86400}, 'unixepoch')
+              AND ${storedDate("season_push_history.show_id", "season_push_history.season")} < date(${NOW_MS} / 1000 - ${60 * 86400}, 'unixepoch') LIMIT ${PURGE_BATCH}) AND ${where}`,
       ),
     ],
   },

@@ -15,11 +15,12 @@ import { effectStatements } from "../security/catalog";
 import { endPending } from "../security/sql";
 import type { ShowSnapshot } from "../tvmaze/seasons";
 import {
-  collapseId, openToken, payloadFor, RENEW_AFTER, RENEW_NOT_BEFORE, sealToken, send, setupOf, signProviderToken,
+  collapseId, openToken, payloadFor, READINESS_PAYLOAD, RENEW_AFTER, RENEW_NOT_BEFORE, sealToken, send, setupOf, signProviderToken,
   type Answer, type Fetcher, type Keys,
 } from "./apns";
 import { USABLE_TOKEN } from "./fanout";
 import { acceptedSince, outcomeStatements, type Outcome, type Try } from "./outcome";
+import { createReminders, dateNewsWaiting, REMINDER } from "./reminder";
 import { decide, type DeliveryRow, type EventPayload, type Facts } from "./rules";
 
 const MINUTE = 60_000;
@@ -38,6 +39,11 @@ const WINDOW = 200;
 const MAX_BAD = 10; // 5% of the window
 const MAX_BAD_IN_ROW = 20;
 const TRIAL_AFTER = 3;
+const READINESS_EVERY = 6 * HOUR;
+const READINESS_TRIES = 3;
+const READINESS_RETRY = 15 * MINUTE;
+/** Readiness is never valid for longer, so the app has looked again by then. */
+const READINESS_LIMIT = 72 * HOUR;
 
 export interface PushDeps {
   fetcher: Fetcher;
@@ -50,6 +56,7 @@ export interface Databases { db: D1Database; journal: D1Database }
 export interface PushSummary {
   skipped?: string;
   requests: number; accepted: number; ambiguous: number; refused: number; suppressed: number; expired: number;
+  reminders: number; background: number;
 }
 
 interface State {
@@ -57,6 +64,7 @@ interface State {
   recent: string; disabling_stopped_at: number | null; disabling_on: number; push_on: number; dispatch_on: number;
   fault_code: string | null; fault_setup: string | null; fault_at: number | null; fault_check_at: number | null; now: number;
 }
+interface Ready { id: string; due: number; before: number | null; token: string; registration: string }
 interface Claimed extends Try { facts: Facts; premiere: boolean; push: Parameters<typeof send>[3] }
 
 export async function runPush(dbs: Databases, ctx: WriteContext, keys: Keys | null, deps: PushDeps = defaultPushDeps): Promise<PushSummary> {
@@ -78,7 +86,7 @@ const HELD = `(COALESCE(t.retry_at, 0) > ${NOW_MS} AND t.failing_registration_id
 const outdated = (c: Claimed, a: Answer & { is: "gone" }) => a.since !== null && c.facts.token!.registeredAt > a.since;
 
 class Run {
-  readonly summary: PushSummary = { requests: 0, accepted: 0, ambiguous: 0, refused: 0, suppressed: 0, expired: 0 };
+  readonly summary: PushSummary = { requests: 0, accepted: 0, ambiguous: 0, refused: 0, suppressed: 0, expired: 0, reminders: 0, background: 0 };
   private state!: State;
   private breaker!: Breaker;
   private token = "";
@@ -104,11 +112,22 @@ class Run {
     if (!this.state.push_on) {
       await mustCommit(this.db, this.ctx, (g) => [endPending(this.db, g.where, "push_off")]);
       this.summary.skipped = "push_off";
-      return;
+      // Phones still have to hear that their local alerts are needed again.
+      if (!this.keys || !this.state.dispatch_on || (await this.ready(1)).length === 0) return;
+    } else {
+      if (this.state.disabling_stopped_at !== null && this.state.disabling_on) await this.journalStop();
+      await this.expire();
     }
-    if (this.state.disabling_stopped_at !== null && this.state.disabling_on) await this.journalStop();
-    await this.expire();
     if (!this.state.dispatch_on) { this.summary.skipped = "paused"; return; }
+    if (this.state.push_on) {
+      try {
+        this.summary.reminders = await createReminders(this.db, this.ctx);
+      } catch (error) {
+        // Other alerts mustn't wait for a repair of this one.
+        log("push_reminders_failed", { code: errorCode(error) });
+        await quietly(() => raiseAlert(this.db, this.ctx, "push_defect:reminders", "warning"));
+      }
+    }
     if (!this.keys) {
       await raiseAlert(this.db, this.ctx, "push_key_missing", "critical");
       this.summary.skipped = "no_key";
@@ -118,7 +137,10 @@ class Run {
     if (this.state.paused_until !== null && this.state.paused_until > this.state.now) { this.summary.skipped = "token_updates"; return; }
     this.breaker = await Breaker.load(this.db, this.ctx, PROVIDER, 15 * MINUTE, 2 * HOUR);
     if (!this.breaker.allows(this.state.now)) this.summary.skipped = "outage";
-    else await this.sendAll();
+    else {
+      if (this.state.push_on) await this.sendAll();
+      await quietly(() => this.sendReadiness());
+    }
     await quietly(() => this.watchQueue());
   }
 
@@ -174,7 +196,7 @@ class Run {
 
   // --------------------------------------------------------------- sending
   private async sendAll(): Promise<void> {
-    await this.loadToken();
+    if (!this.token) await this.loadToken();
     const s = this.state;
     // A different key, host or topic may be the repair: look at once.
     const fault = s.fault_code !== null;
@@ -202,10 +224,7 @@ class Run {
       }
       if (careful && this.summary.accepted > before) {
         careful = false;
-        if (fault) {
-          await this.saveState(`fault_code = NULL, fault_setup = NULL, fault_at = NULL, fault_check_at = NULL`);
-          await resolveAlert(this.db, this.ctx, "push_configuration");
-        }
+        if (fault) await this.faultOver();
         await resolveAlert(this.db, this.ctx, "push_trial");
       }
     }
@@ -287,7 +306,7 @@ class Run {
         push: {
           apnsId: newId(), deviceToken: token.token, expiresAt: decision.expiresAt,
           collapseId: await collapseId(d, eventKeys.get(d.event_seq!) ?? d.alert_key),
-          payload: payloadFor(decision.message, d.show_id, { epoch, seq: decision.seq }),
+          payload: payloadFor(decision.message, d.show_id, decision.seq === null ? null : { epoch, seq: decision.seq }),
         },
       };
       out.push(claimed);
@@ -307,9 +326,13 @@ class Run {
               AND EXISTS (SELECT 1 FROM apns_tokens t WHERE t.installation_id = deliveries.installation_id AND t.registration_id = ?9 AND ${USABLE_TOKEN})
               AND (SELECT write_seq FROM provider_snapshots WHERE show_id = deliveries.show_id AND provider = 'tvmaze' AND scope = '') = ?10
               AND (?11 IS NULL OR (SELECT write_seq FROM provider_snapshots WHERE show_id = deliveries.show_id AND provider = 'motn' AND scope = '') = ?11)
+              AND (?12 = 0 OR (${config("reminder_enabled")} = '1' AND EXISTS (SELECT 1 FROM season_push_history h WHERE h.installation_id = deliveries.installation_id
+                    AND h.show_id = deliveries.show_id AND h.season = deliveries.season AND h.date_alert_at = ?13
+                    AND (h.reminding = deliveries.id OR h.reminded_by = deliveries.id) AND NOT ${dateNewsWaiting("h")})))
               AND ${where}`,
         ).bind(d.id, attemptId, decision.expiresAt, decision.validUntil, f.settings.pushSince, f.settings.restoredAt,
-          f.installation!.projection_token, own.monitoring_id, token.registration, f.tv!.seq, f.motn?.seq ?? null),
+          f.installation!.projection_token, own.monitoring_id, token.registration, f.tv!.seq, f.motn?.seq ?? null,
+          d.kind === REMINDER ? 1 : 0, f.history?.date_alert_at ?? null),
         this.db.prepare(
           `INSERT INTO delivery_attempts (id, delivery_id, attempt, apns_id, token_version, registration_id, setup, started_at)
            SELECT ?2, id, attempts, ?3, ?4, ?5, ?6, ${NOW_MS} FROM deliveries WHERE id = ?1 AND attempt_id = ?2 AND state = 'submitting' AND ${where}`,
@@ -345,13 +368,18 @@ class Run {
     }
     if (mine.length === 0) return [];
 
-    const maintenance = (await readJournalFlagsUncached(this.dbs.journal)).maintenanceMode;
-    if (maintenance || this.deps.clock() - claimedAt > CLAIM_TO_SEND_MS) {
-      this.stop ||= maintenance;
+    if (!(await this.maySend(claimedAt))) {
       await this.record(mine.map((c) => [c, { is: "put_back", status: null, reason: "not_sent" }]));
       return [];
     }
     return mine;
+  }
+
+  /** The last look before a request: no restore has begun, and the claim is fresh. */
+  private async maySend(claimedAt: number): Promise<boolean> {
+    const maintenance = (await readJournalFlagsUncached(this.dbs.journal)).maintenanceMode;
+    this.stop ||= maintenance;
+    return !maintenance && this.deps.clock() - claimedAt <= CLAIM_TO_SEND_MS;
   }
 
   private async databaseNow(): Promise<number> {
@@ -372,10 +400,6 @@ class Run {
       if (a.is === "gone" && outdated(group[i]!, a)) return { is: "defect", status: a.status, reason: a.reason };
       return a;
     });
-    const expired = answers.some((a) => a.is === "token_expired");
-    const mayRenew = expired && !this.renewed && this.state.now - this.state.provider_token_at! >= RENEW_NOT_BEFORE;
-    const fault = answers.find((a) => a.is === "fault" || (a.is === "token_expired" && !mayRenew));
-
     await this.record(group.map((c, i) => [c, outcomes[i]!]), answers);
 
     for (const a of answers) {
@@ -387,6 +411,18 @@ class Run {
       }
       if (a.is === "defect") await quietly(() => raiseAlert(this.db, this.ctx, `push_defect:${a.reason}`, "warning"));
     }
+    await this.consequences(answers);
+    for (const [i, a] of answers.entries()) {
+      if (a.is === "bad_token" || (a.is === "gone" && a.since !== null && !outdated(group[i]!, a))) await quietly(() => this.disableToken(group[i]!));
+    }
+    return answers.some((a) => a.is === "bad_token");
+  }
+
+  /** What answers say about our setup and about Apple's service. */
+  private async consequences(answers: Answer[]): Promise<void> {
+    const expired = answers.some((a) => a.is === "token_expired");
+    const mayRenew = expired && !this.renewed && this.state.now - this.state.provider_token_at! >= RENEW_NOT_BEFORE;
+    const fault = answers.find((a) => a.is === "fault" || (a.is === "token_expired" && !mayRenew));
     if (fault && "reason" in fault) await this.faultAgain(fault.reason);
     else if (mayRenew) {
       // Our provider token is too old for Apple. With a new one the alerts given
@@ -400,10 +436,86 @@ class Run {
       this.state.pauses = 0;
     }
     await this.noteHealth(answers);
-    for (const [i, a] of answers.entries()) {
-      if (a.is === "bad_token" || (a.is === "gone" && a.since !== null && !outdated(group[i]!, a))) await quietly(() => this.disableToken(group[i]!));
+  }
+
+  // ------------------------------------------- "check your readiness" (§6)
+  private wake(group: Ready[]): Promise<Answer[]> {
+    return Promise.all(group.map((w) => {
+      this.summary.requests++;
+      return send(this.deps.fetcher, this.keys!, this.token, { apnsId: newId(), deviceToken: w.token, collapseId: null, expiresAt: 0, payload: READINESS_PAYLOAD });
+    }));
+  }
+
+  /** Installations to wake. Push may be off and their provisional time over,
+   *  since those are reasons for it. */
+  private ready(limit: number): Promise<Ready[]> {
+    return readAll<Ready>(this.ctx, this.db.prepare(
+      `SELECT i.id, i.readiness_push_due_at AS due, i.readiness_pushed_at AS before, t.token, t.registration_id AS registration
+         FROM installations i JOIN apns_tokens t ON t.installation_id = i.id
+        WHERE i.readiness_push_due_at <= ${NOW_MS} AND i.readiness_push_due_at > ${NOW_MS} - ${READINESS_LIMIT}
+          AND COALESCE(i.readiness_retry_at, 0) <= ${NOW_MS} AND COALESCE(i.readiness_pushed_at, 0) <= ${NOW_MS} - ${READINESS_EVERY}
+          AND i.status IN ('active','provisional') AND t.registration_id IS NOT NULL AND ${USABLE_TOKEN} AND NOT ${HELD}
+        ORDER BY i.readiness_push_due_at LIMIT ?2`).bind(this.setup, limit));
+  }
+
+  /** Background pushes, after all alerts. Best effort: the limit on readiness is
+   *  what really protects people. Each mark is taken before its request, so a
+   *  run that dies sends none twice. */
+  private async sendReadiness(): Promise<void> {
+    await mustCommit(this.db, this.ctx, (g) => [this.db.prepare(
+      `UPDATE installations SET readiness_push_due_at = NULL WHERE readiness_push_due_at <= ${NOW_MS} - ${READINESS_LIMIT} AND ${g.where}`)]);
+    if (this.stop || (await this.ready(1)).length === 0) return;
+    const fault = this.state.fault_code !== null;
+    if (fault && this.state.fault_setup === this.setup && (this.state.fault_check_at ?? 0) > this.state.now) return;
+    if (!this.token) await this.loadToken();
+    // After an outage somebody's push mustn't be what shows that it is over.
+    if (!this.breaker.clean && !(await this.probe())) return;
+    // While our setup is in doubt, one push, and more only if Apple accepts it.
+    let careful = fault || (await this.inTrial());
+    for (let group = 0; group < MAX_GROUPS && !this.stop && this.deps.clock() - this.started < RUN_MS; group++) {
+      const waiting = await this.ready(careful ? 1 : GROUP);
+      if (waiting.length === 0) return;
+      const claimedAt = this.deps.clock();
+      const results = await mustCommit(this.db, this.ctx, (g) => waiting.map((w) => this.db.prepare(
+        `UPDATE installations SET readiness_push_due_at = NULL, readiness_pushed_at = ${NOW_MS},
+                readiness_tries = CASE WHEN readiness_tried = ?2 THEN readiness_tries + 1 ELSE 1 END, readiness_tried = ?2
+          WHERE id = ?1 AND readiness_push_due_at = ?2 AND status IN ('active','provisional') AND ${this.lease()}
+            AND (SELECT value FROM config WHERE key = 'dispatch_enabled') = '1'
+            AND EXISTS (SELECT 1 FROM apns_tokens t WHERE t.installation_id = ?1 AND t.registration_id = ?3 AND ${USABLE_TOKEN}) AND ${g.where}`,
+      ).bind(w.id, w.due, w.registration)));
+      const mine = waiting.filter((_, i) => results[i]!.meta.changes === 1);
+      if (mine.length === 0) return; // changed just now: the next run looks again
+      const go = await this.maySend(claimedAt);
+      const answers = go ? await this.wake(mine) : [];
+      await mustCommit(this.db, this.ctx, (g) => mine.map((w, i) => this.readinessDone(g.where, w, answers[i])));
+      if (!go) return;
+      this.summary.background += answers.filter((a) => a.is === "accepted").length;
+      for (const a of answers) if (a.is !== "accepted") log("push_readiness_failed", { code: a.reason, status: a.status });
+      await this.consequences(answers);
+      // Perhaps our host or topic is wrong, so this run uses up no more marks.
+      if (answers.every((a) => a.is === "bad_token")) return fault && !this.stop ? this.faultAgain(null) : undefined;
+      if (careful) {
+        if (answers[0]!.is !== "accepted") return fault && !this.stop ? this.faultAgain(null) : undefined;
+        if (fault) await this.faultOver();
+        careful = false;
+      }
     }
-    return answers.some((a) => a.is === "bad_token");
+  }
+
+  /** Without an answer: not sent, so nothing counts. A mark set meanwhile stays. */
+  private readinessDone(where: string, w: Ready, answer: Answer | undefined): D1PreparedStatement {
+    const change = (set: string, ...params: unknown[]) => this.db.prepare(`UPDATE installations SET ${set} WHERE id = ?1 AND ${where}`).bind(w.id, ...params);
+    if (!answer || ["token_expired", "token_updates", "fault"].includes(answer.is)) {
+      return change(`readiness_push_due_at = COALESCE(readiness_push_due_at, ?2), readiness_pushed_at = ?3, readiness_tries = MAX(readiness_tries - 1, 0)`, w.due, w.before);
+    }
+    if (answer.is === "refused" || answer.is === "bad_token") {
+      // The same mark again, or the newer one, which has all its tries left.
+      const again = `(readiness_push_due_at IS NOT NULL OR readiness_tries < ${READINESS_TRIES})`;
+      return change(`readiness_push_due_at = COALESCE(readiness_push_due_at, CASE WHEN ${again} THEN ?2 END),
+        readiness_pushed_at = CASE WHEN ${again} THEN ?3 ELSE readiness_pushed_at END, readiness_retry_at = ${NOW_MS} + ?4`,
+      w.due, w.before, Math.max(READINESS_RETRY, answer.is === "refused" ? answer.retryAfterMs : 0));
+    }
+    return change(`readiness_retry_at = NULL`);
   }
 
   /** An outage is three answers in a row that are missing or Apple's own errors. */
@@ -507,6 +619,7 @@ class Run {
     if (answer.is === "unknown" || (answer.is === "refused" && answer.status >= 500)) {
       await this.breaker.failure(this.state.now, { code: "no_answer" });
       this.summary.skipped = "outage";
+      this.stop = true;
       return false;
     }
     await this.breaker.success();
@@ -529,6 +642,12 @@ class Run {
       `fault_code = COALESCE(?1, fault_code), fault_setup = ?2, fault_at = COALESCE(fault_at, ${NOW_MS}),
        fault_check_at = ${NOW_MS} + CASE WHEN COALESCE(fault_at, ${NOW_MS}) < ${NOW_MS} - ${DAY} THEN ${HOUR} ELSE ${15 * MINUTE} END`, code, this.setup);
     await raiseAlert(this.db, this.ctx, "push_configuration", "critical");
+  }
+
+  private async faultOver(): Promise<void> {
+    await this.saveState(`fault_code = NULL, fault_setup = NULL, fault_at = NULL, fault_check_at = NULL`);
+    this.state.fault_code = null;
+    await resolveAlert(this.db, this.ctx, "push_configuration");
   }
 
   private async pause(): Promise<void> {
@@ -579,7 +698,7 @@ export async function readFacts(db: D1Database, ctx: WriteContext, ids: string[]
              ON e.seq = d.event_seq OR (d.alert_key GLOB 'g:*' AND e.show_id = d.show_id AND e.kind = d.kind
                   AND 'g:' || json_extract(e.payload_json, '$.groupKey') = d.alert_key AND json_extract(e.payload_json, '$.alert') = 1)
           WHERE d.id IN ${chosen} ORDER BY e.seq`),
-      q(`SELECT show_id, snapshot_json, write_seq FROM provider_snapshots WHERE provider = 'tvmaze' AND scope = ''
+      q(`SELECT show_id, snapshot_json, write_seq, last_validated_at FROM provider_snapshots WHERE provider = 'tvmaze' AND scope = ''
             AND show_id IN (SELECT show_id FROM deliveries WHERE id IN ${chosen})`),
       // Only this season and country: a whole MotN snapshot can be large.
       q(`SELECT d.id AS delivery, p.write_seq, json_type(p.snapshot_json, '$.seasons."' || d.season || '"') IS NOT NULL AS matched,
@@ -588,7 +707,7 @@ export async function readFacts(db: D1Database, ctx: WriteContext, ids: string[]
           WHERE d.id IN ${chosen} AND d.country IS NOT NULL`),
       db.prepare(`SELECT country, old_service, new_service FROM motn_aliases WHERE approved = 1`),
       q(`SELECT country, service, name FROM motn_services WHERE name IS NOT NULL AND country IN (SELECT country FROM deliveries WHERE id IN ${chosen})`),
-      q(`SELECT d.id AS delivery, h.last_date, h.last_certain FROM deliveries d JOIN season_push_history h
+      q(`SELECT d.id AS delivery, h.last_date, h.last_certain, h.date_alert_at, h.reminding, h.reminded_by, ${dateNewsWaiting("h")} AS alert_waiting FROM deliveries d JOIN season_push_history h
              ON h.installation_id = d.installation_id AND h.show_id = d.show_id AND h.season = d.season WHERE d.id IN ${chosen}`),
       q(`SELECT d.id AS delivery, COUNT(o.id) AS n FROM deliveries d LEFT JOIN deliveries o
              ON o.installation_id = d.installation_id AND o.id <> d.id AND o.counted_at > ${NOW_MS} - ${DAY} WHERE d.id IN ${chosen} GROUP BY d.id`),
@@ -613,6 +732,7 @@ export async function readFacts(db: D1Database, ctx: WriteContext, ids: string[]
       settings: {
         pushEnabled: settings.get("push_enabled") === "1", pushSince: number("push_enabled_since"), restoredAt: number("push_restored_at"),
         dailyLimit: number("push_daily_limit", 20), provisionalEnabled: settings.get("provisional_enabled") === "1",
+        remindersEnabled: settings.get("reminder_enabled") === "1", reminderGapMs: number("reminder_gap_days", 21) * DAY,
       },
       installation: (installations!.find((r) => r.id === d.installation_id) as Facts["installation"] | undefined) ?? null,
       token: token ? {
@@ -622,7 +742,7 @@ export async function readFacts(db: D1Database, ctx: WriteContext, ids: string[]
       associations: mine(associations!) as Facts["associations"],
       plan: { links: mine(links!) as unknown as LinkInput[], subscriptions: subs, approvedClaims, restoreRefreshUntil: number("restore_refresh_until") },
       events: about(events!).map((e) => ({ seq: e.seq, detectedAt: e.detected_at, payload: JSON.parse(e.payload_json) as EventPayload })),
-      tv: show ? { snapshot: JSON.parse(show.snapshot_json) as ShowSnapshot, seq: show.write_seq } : null,
+      tv: show ? { snapshot: JSON.parse(show.snapshot_json) as ShowSnapshot, seq: show.write_seq, validatedAt: show.last_validated_at } : null,
       motn: offers ? { matched: offers.matched === 1, offers: offers.offers ? JSON.parse(offers.offers) as string[] : null, seq: offers.write_seq } : null,
       aliases: aliases!.filter((a) => a.country === "*" || a.country === d.country).map((a) => ({ old: a.old_service, new: a.new_service })),
       serviceNames: new Map(names!.filter((r) => r.country === d.country).map((r) => [r.service, r.name])),

@@ -6,7 +6,8 @@ import { mustCommit } from "../db/guarded";
 import { NOW_MS, sqlId } from "../db/sql";
 import { inRolloutSql, LIVE, ROW_UUID } from "../demand";
 import { PermanentError, type Handler } from "../outbox";
-import { alertClose, type EventPayload, premiereIn } from "./rules";
+import { dateChanged } from "./reminder";
+import { alertClose, DATE_KINDS, type EventPayload, premiereIn } from "./rules";
 
 const DAY = 86_400_000;
 export const PAGE = 1000;
@@ -38,9 +39,13 @@ export const fanout: Handler = async ({ db }, ctx, row) => {
     .first<{ seq: number; show_id: number; kind: string; country: string | null; payload_json: string; detected_at: number; now: number }>();
   if (!event) throw new PermanentError("no_event");
   const payload = JSON.parse(event.payload_json) as EventPayload;
-  if (payload.alert !== true) return;
+  // Reminders follow every change of the date, whoever is told about it, but
+  // only once the alerts exist, because a reminder waits for those.
+  const reminders = (where: string) => DATE_KINDS.includes(event.kind) && payload.season !== null
+    ? [dateChanged(db, where, event.show_id, payload.season, event.kind === "season_date_withdrawn")] : [];
+  if (payload.alert !== true) return reminders;
   const expiresAt = expiryOf(event.kind, payload, event.detected_at);
-  if (expiresAt <= event.now || event.detected_at <= event.now - MAX_AGE) return;
+  if (expiresAt <= event.now || event.detected_at <= event.now - MAX_AGE) return reminders;
 
   // Seasons announced together are one alert. Each person gets it for the
   // members that are news to them, whichever member's row runs first.
@@ -79,5 +84,5 @@ export const fanout: Handler = async ({ db }, ctx, row) => {
     if (result!.meta.changes < PAGE) break;
   }
   // Once more together with `done`, for anyone who came to qualify meanwhile.
-  return (condition) => [page(condition)];
+  return (condition) => [page(condition), ...reminders(condition)];
 };

@@ -20,6 +20,7 @@ CREATE TABLE deliveries (
   country TEXT,
   tracking_id TEXT NOT NULL,              -- the association it was created for
   premiere INTEGER NOT NULL DEFAULT 0,    -- 1: sent first, exempt from the daily limit
+  premiere_date TEXT,                     -- a reminder's: the date it is for
   state TEXT NOT NULL CHECK (state IN
     ('pending','submitting','apns_accepted','apns_ambiguous','apns_rejected','expired','suppressed')),
   reason TEXT,
@@ -81,7 +82,7 @@ UPDATE watchlist_associations SET tracking_id = lower(hex(randomblob(16))),
        monitoring_id = CASE WHEN monitored_since IS NOT NULL THEN lower(hex(randomblob(16))) END;
 
 -- What each installation was last told about a season. Outlives deliveries and
--- goes with the association. The reminder columns are used from 4b on.
+-- goes with the association.
 CREATE TABLE season_push_history (
   installation_id TEXT NOT NULL,
   show_id INTEGER NOT NULL,
@@ -90,8 +91,9 @@ CREATE TABLE season_push_history (
   last_date TEXT,                         -- NULL: told that there is no date
   last_certain INTEGER NOT NULL,          -- 1: Apple accepted that message
   date_alert_at INTEGER,                  -- last alert that gave a date
-  reminder_at INTEGER,
+  reminder_at INTEGER,                    -- when the next reminder is due
   reminder_round INTEGER NOT NULL DEFAULT 0,
+  reminding TEXT,                         -- this round's delivery, until it ends
   reminded_at INTEGER,
   reminded_by TEXT,                       -- the delivery that did it
   PRIMARY KEY (installation_id, show_id, season),
@@ -99,6 +101,9 @@ CREATE TABLE season_push_history (
     REFERENCES watchlist_associations(installation_id, show_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX season_push_history_date ON season_push_history (last_date) WHERE last_date IS NOT NULL;
+CREATE INDEX season_push_history_season ON season_push_history (show_id, season);
+CREATE INDEX season_push_history_due ON season_push_history (reminder_at, show_id, season) WHERE reminder_at IS NOT NULL;
+CREATE INDEX season_push_history_reminding ON season_push_history (reminding) WHERE reminding IS NOT NULL;
 
 -- registration_id: new on every successful registration, also of the same token.
 -- token_version keeps its meaning, because replayed removals match it.
@@ -128,7 +133,13 @@ CREATE TABLE push_state (
 INSERT INTO push_state (id) VALUES (1);
 INSERT INTO provider_state (provider) VALUES ('apns');
 
+-- Telling the app to check its readiness again (§6). readiness_push_due_at is the
+-- mark. tries: how often the mark in `tried` was tried. retry_at: not before.
 ALTER TABLE installations ADD COLUMN readiness_pushed_at INTEGER;
+ALTER TABLE installations ADD COLUMN readiness_tries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE installations ADD COLUMN readiness_tried INTEGER;
+ALTER TABLE installations ADD COLUMN readiness_retry_at INTEGER;
+CREATE INDEX installations_readiness ON installations (readiness_push_due_at) WHERE readiness_push_due_at IS NOT NULL;
 ALTER TABLE motn_services ADD COLUMN name TEXT;
 
 INSERT INTO config (key, value) VALUES

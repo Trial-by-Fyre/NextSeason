@@ -5,11 +5,14 @@ import { count, db, FakeQueue, messageBatch, setFlag, setMaintenance, useFreshDa
 
 useFreshDatabases();
 
+const configs = Object.entries(import.meta.glob("../wrangler*.jsonc", { query: "?raw", import: "default", eager: true })) as [string, string][];
+
 const testEnv = (queue: FakeQueue): Env => ({
   BACKEND: "dev", DB: env.DB, JOURNAL: env.JOURNAL, DISPATCH: queue.asQueue(),
 });
 
 async function addFanout() {
+  await db().prepare(`INSERT INTO events (event_key, show_id, kind, payload_json, detected_at, created_guard) VALUES ('e1', 1, 'season_time_changed', '{"alert":false}', 0, 'g')`).run();
   await db().prepare(
     `INSERT INTO outbox (id, kind, ref_key, state, next_attempt_at, created_at) VALUES (?, 'fanout', '1', 'pending', 0, 0)`,
   ).bind(crypto.randomUUID()).run();
@@ -51,6 +54,26 @@ describe("Worker entry points", () => {
     expect(await count(`SELECT COUNT(*) FROM alerts WHERE key = 'schema_incompatible'`)).toBe(1);
   });
 
+  it("on an unknown schema, messages wait for the right build (#27)", async () => {
+    await setFlag("breaking_schema_version", "99");
+    const after = async (name: string, attempts: number) => {
+      const batch = messageBatch(name, [{ outboxId: "x", kind: "fanout", fence: "f", dispatchId: "d" }], attempts);
+      await onQueue(batch, testEnv(new FakeQueue()));
+      return [batch.messages[0]!.outcome, batch.messages[0]!.retryDelay];
+    };
+    expect(await after("nextseason-dev-dispatch", 5)).toEqual(["retry", 300]);
+    expect(await after("nextseason-dev-dispatch", 6)).toEqual(["ack", undefined]); // else it would count as dead
+    expect(await after("nextseason-dev-dispatch-dlq", 1)).toEqual(["ack", undefined]);
+  });
+
+  it("no Worker keeps traces, which would hold device tokens and installation IDs (#27)", () => {
+    expect(configs).toHaveLength(3);
+    for (const [file, text] of configs) {
+      expect(text, file).toContain('"traces": { "enabled": false }');
+      expect(text, file).not.toContain('"traces": { "enabled": true }');
+    }
+  });
+
   it("queue batches write a consumer heartbeat and usage (L7)", async () => {
     const queue = new FakeQueue();
     await addFanout();
@@ -59,7 +82,7 @@ describe("Worker entry points", () => {
     await onQueue(messageBatch("nextseason-dev-dispatch-dlq", []), testEnv(queue));
     expect(await count(`SELECT COUNT(*) FROM heartbeats WHERE name IN ('consumer','dlq_consumer') AND last_success_at IS NOT NULL`)).toBe(2);
     expect(await count(`SELECT queue_messages FROM usage_daily WHERE component = 'queue:consumer'`)).toBe(1);
-    // Until #27, fan-out completes without deliveries (#26 §5).
+    // An event without an alert creates no delivery (P4-7).
     expect(await count(`SELECT COUNT(*) FROM outbox WHERE state = 'done'`)).toBe(1);
     expect(await count(`SELECT COUNT(*) FROM deliveries`)).toBe(0);
   });

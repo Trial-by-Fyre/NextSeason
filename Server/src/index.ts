@@ -8,11 +8,12 @@ import { getJournalFlags, purgeJournal, resolvePending } from "./journal";
 import { errorCode, log } from "./log";
 import { flushUsage, heartbeatFinish, heartbeatStart, raiseAlert, reportLegacyAttestations, watchdog } from "./ops";
 import {
-  consume, consumeDeadLetters, dispatch, outboxHealth, sweep,
+  CLAIM_LIMIT, consume, consumeDeadLetters, dispatch, outboxHealth, sweep,
   type DispatchMessage, type Handler,
 } from "./outbox";
 import { settleExpired } from "./quota";
 import { checkRestoreCanary } from "./restore";
+import { fanout } from "./push/fanout";
 import { purge } from "./retention";
 import { cleanupUnknownShows, runAdmission } from "./admission";
 import { runHistoryRecovery } from "./entitlements/notifications";
@@ -44,9 +45,8 @@ export function setServicesForTest(env: Env, services: Services | undefined): vo
   else servicesCache = new WeakMap();
 }
 
-/** Outbox handlers by kind. Until #27, `fanout` completes without deliveries:
- *  the events stay, and old ones never turn into pushes when #27 arrives. */
-export const handlers: Record<string, Handler> = { fanout: async () => undefined };
+/** Outbox handlers by kind. */
+export const handlers: Record<string, Handler> = { fanout };
 
 export const CRON_DISPATCH = "* * * * *";
 export const CRON_MAINTENANCE = "*/5 * * * *";
@@ -78,7 +78,10 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
     case CRON_DISPATCH:
       if (flags.dispatchEnabled) {
         await runJob(env, "dispatch", 60_000, async (ctx) => {
-          await dispatch({ db: env.DB, queue: env.DISPATCH }, ctx);
+          // Up to 500 rows, so a busy release day doesn't hold up premiere alerts (#27 §2.2).
+          for (let i = 0; i < 10; i++) {
+            if ((await dispatch({ db: env.DB, queue: env.DISPATCH }, ctx)).sent < CLAIM_LIMIT) break;
+          }
         });
       }
       await runJob(env, "minute", 60_000, async (ctx) => {
@@ -96,7 +99,7 @@ export async function scheduled(cron: string, env: Env): Promise<void> {
         await outboxHealth(env.DB, ctx, { dispatchEnabled: flags.dispatchEnabled, maintenance: false });
         await watchdog(env.DB, ctx, {
           maintenance: false, dispatchEnabled: flags.dispatchEnabled, tvmazeEnabled: flags.tvmazeEnabled,
-          motnEnabled: flags.motnEnabled,
+          motnEnabled: flags.motnEnabled, pushEnabled: flags.pushEnabled,
         });
         await runStatusJob(env, services, ctx, flags);
         // A history recovery window in progress resumes every 5 minutes (F13).
@@ -128,9 +131,23 @@ function historyLimits(env: Env, flags: Awaited<ReturnType<typeof getFlags>>) {
   };
 }
 
+/** `max_retries` of the dispatch queue in wrangler.jsonc. */
+const MAX_RETRIES = 5;
+
 /** Queue entry point. Consumers write a heartbeat and usage per batch (L7). */
 export async function queue(batch: MessageBatch<DispatchMessage>, env: Env): Promise<void> {
   const deps = { db: env.DB, journal: env.JOURNAL };
+  // A build that doesn't know the schema must not finish work it can't do. The
+  // messages wait for the right build. On its last try a message is dropped
+  // instead, so that the row isn't taken for dead: the sweeper sends it again.
+  if (!schemaCompatible(await getFlags(env.DB))) {
+    await raiseAlert(env.DB, await openContext(env.DB), "schema_incompatible", "critical");
+    for (const message of batch.messages) {
+      if (batch.queue.endsWith("-dlq") || message.attempts > MAX_RETRIES) message.ack();
+      else message.retry({ delaySeconds: 300 });
+    }
+    return;
+  }
   const dlq = batch.queue.endsWith("-dlq");
   const name = dlq ? "dlq_consumer" : "consumer";
   const usage = { rowsRead: 0, rowsWritten: 0 };

@@ -3,7 +3,6 @@
 import { describe, expect, it } from "vitest";
 import { getFlags } from "../src/config";
 import { openContext } from "../src/db/guarded";
-import { handlers } from "../src/index";
 import { projectInstallation } from "../src/projection";
 import { CRON_TVMAZE, providerScheduled } from "../src/provider";
 import { runTvmaze, type RunDeps } from "../src/tvmaze/run";
@@ -11,7 +10,9 @@ import { apiEnv, Client } from "./api";
 import { applyD1Migrations, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { count, db, faulty, restoreSnapshot, setFlag, setMaintenance, takeSnapshot, useFreshDatabases } from "./helpers";
-import { seedAssociations, seedInstallation } from "./world";
+import { dateText } from "../src/push/text";
+import { FakeApns, fanOut, pushOn, run as push } from "./push-world";
+import { seedAssociations, seedInstallation, seedShows, seedToken } from "./world";
 
 useFreshDatabases();
 
@@ -145,14 +146,60 @@ describe("projection columns (§2.2)", () => {
   it("the migration sets both times for existing rows only (P3-111)", async () => {
     await reset();
     await applyD1Migrations(env.DB, env.MAIN_MIGRATIONS.filter((m) => m.name < "0007"));
-    const { installationId } = await seedInstallation();
-    await seedAssociations(installationId, [1]);
+    const old = async (installationId: string, show: number, effective: number) => {
+      await seedShows([show]);
+      await db().prepare(`INSERT INTO watchlist_associations (installation_id, show_id, state, added_at, sort_order, baseline_seq, effective_monitoring)
+        VALUES (?, ?, 'active', 0, 0, 0, ?)`).bind(installationId, show, effective).run();
+    };
+    await old((await seedInstallation()).installationId, 1, 1);
     await db().prepare(`UPDATE installations SET country = 'US'`).run();
-    await seedAssociations((await seedInstallation()).installationId, [2], 0);
+    await old((await seedInstallation()).installationId, 2, 0);
     await applyD1Migrations(env.DB, env.MAIN_MIGRATIONS);
     expect(await count(`SELECT COUNT(*) FROM watchlist_associations WHERE eligible = 1 AND monitored_since > 1000000`)).toBe(1);
     expect(await count(`SELECT COUNT(*) FROM watchlist_associations WHERE eligible = 0 AND monitored_since IS NULL`)).toBe(1);
     expect(await count(`SELECT COUNT(*) FROM installations WHERE country_changed_at > 1000000`)).toBe(1);
+  });
+});
+
+describe("from TVMaze to the phone (#27)", () => {
+  it("a date TVMaze reports becomes one alert; a correction of it, a second one", async () => {
+    await pushOn();
+    const { tv, id } = await setup([1]);
+    await seedToken(id);
+    await run(tv);
+    const apns = new FakeApns();
+    for (const inDays of [60, 67, 67]) {
+      tv.show(1, [[1, "2020-01-01"], [2, day(inDays)]], 5 + inDays);
+      await dueNow();
+      await run(tv);
+      await fanOut();
+      await push(apns);
+    }
+    const said = (n: number) => dateText(day(n), Date.now());
+    expect(apns.texts).toEqual([`Season 2 premieres ${said(60)}.`, `New date: Season 2 now premieres ${said(67)}.`]);
+    expect(await count(`SELECT COUNT(*) FROM season_push_history WHERE last_date = '${day(67)}' AND last_certain = 1`)).toBe(1);
+  });
+
+  it("a premiere that is due alerts once, and the fallback stays silent", async () => {
+    await pushOn();
+    const { tv, id } = await setup([1]);
+    await seedToken(id);
+    const at = Date.now() + 110 * 60_000;
+    const date = new Date(at).toISOString().slice(0, 10);
+    tv.show(1, [[1, "2020-01-01"], [2, date]]);
+    (tv.shows.get(1) as { body: { _embedded: object } }).body._embedded = {
+      seasons: [{ number: 1, premiereDate: "2020-01-01", endDate: null }, { number: 2, premiereDate: date, endDate: null }],
+      nextepisode: { season: 2, number: 1, airdate: date, airstamp: new Date(at).toISOString(), airtime: "20:00" },
+    };
+    await run(tv);
+    await dueNow("tvmaze_calendar");
+    await run(tv);
+    await fanOut();
+    const apns = new FakeApns();
+    await push(apns);
+    await push(apns);
+    expect(apns.texts).toEqual([`Season 2 premieres ${dateText(date, Date.now())}.`]);
+    expect(apns.sent[0]!.headers.get("apns-expiration")).toBe(String(Math.floor(at / 1000)));
   });
 });
 
@@ -735,10 +782,10 @@ describe("provider Worker and what the app sees", () => {
     await setMaintenance(true);
     await go();
     await setMaintenance(false);
-    await setFlag("schema_version", "3");
+    await setFlag("schema_version", "4");
     await go();
     expect(tv.calls).toEqual([]);
-    await setFlag("schema_version", "4");
+    await setFlag("schema_version", "5");
     await go();
     expect(tv.details).toHaveLength(1);
     expect(await count(`SELECT provider_calls FROM usage_daily WHERE component = 'cron:tvmaze'`)).toBe(2);
@@ -760,9 +807,5 @@ describe("provider Worker and what the app sees", () => {
     await db().prepare(`UPDATE provider_snapshots SET last_validated_at = ?`).bind(Date.now()).run();
     await setFlag("tvmaze_enabled", "0");
     expect((await states())[1]).toBe("provider_stale");
-  });
-
-  it("fan-out rows complete without deliveries until #27", async () => {
-    expect(await handlers.fanout!({ db: env.DB, journal: env.JOURNAL }, await openContext(db()), {} as never)).toBeUndefined();
   });
 });

@@ -3,6 +3,7 @@
 
 import { guardedBatch, type WriteContext } from "./db/guarded";
 import { NOW_MS } from "./db/sql";
+import { storedDate } from "./push/reminder";
 
 const DAY = 24 * 60 * 60 * 1000;
 export const PURGE_BATCH = 500;
@@ -16,21 +17,18 @@ const olderThan = (days: number) => `${NOW_MS} - ${days * DAY}`;
 
 export const RULES: Rule[] = [
   {
-    // Completed deliveries 90 days, folded into the compact per-event summary.
+    // Finished deliveries 90 days, then only counted by day, kind and state.
     name: "deliveries",
     statements: (db, where) => {
       const batch = `SELECT id FROM deliveries
-        WHERE state IN ('accepted','failed','suppressed','expired') AND updated_at < ${olderThan(90)}
+        WHERE state IN ('apns_accepted','apns_ambiguous','apns_rejected','expired','suppressed') AND updated_at < ${olderThan(90)}
         LIMIT ${PURGE_BATCH}`;
       return [
         db.prepare(
-          `INSERT INTO delivery_summaries (event_seq, accepted, failed, other)
-           SELECT event_seq, SUM(state = 'accepted'), SUM(state = 'failed'),
-                  SUM(state NOT IN ('accepted','failed'))
-             FROM deliveries WHERE id IN (${batch}) AND ${where} GROUP BY event_seq
-           ON CONFLICT (event_seq) DO UPDATE SET
-             accepted = accepted + excluded.accepted, failed = failed + excluded.failed,
-             other = other + excluded.other`,
+          `INSERT INTO delivery_summaries (day, kind, state, count)
+           SELECT date(created_at / 1000, 'unixepoch'), kind, state, COUNT(*)
+             FROM deliveries WHERE id IN (${batch}) AND ${where} GROUP BY 1, 2, 3
+           ON CONFLICT (day, kind, state) DO UPDATE SET count = count + excluded.count`,
         ),
         db.prepare(`DELETE FROM deliveries WHERE id IN (${batch}) AND ${where}`),
       ];
@@ -42,6 +40,20 @@ export const RULES: Rule[] = [
       db.prepare(
         `DELETE FROM delivery_attempts WHERE id IN (SELECT id FROM delivery_attempts
            WHERE started_at < ${olderThan(30)} LIMIT ${PURGE_BATCH}) AND ${where}`,
+      ),
+    ],
+  },
+  {
+    // What people were told about a season, until 60 days after its premiere. The
+    // stored date counts too: a premiere can move without anyone being told, and
+    // the season must still bring only one reminder.
+    name: "season_push_history",
+    statements: (db, where) => [
+      db.prepare(
+        `DELETE FROM season_push_history WHERE (installation_id, show_id, season) IN (
+           SELECT installation_id, show_id, season FROM season_push_history
+            WHERE last_date < date(${NOW_MS} / 1000 - ${60 * 86400}, 'unixepoch')
+              AND ${storedDate("season_push_history.show_id", "season_push_history.season")} < date(${NOW_MS} / 1000 - ${60 * 86400}, 'unixepoch') LIMIT ${PURGE_BATCH}) AND ${where}`,
       ),
     ],
   },

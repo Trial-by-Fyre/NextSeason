@@ -12,6 +12,7 @@ import { emptyFacts, type FactSet } from "./facts";
 import { mergeFactsBatch, type MergeOutcome } from "./merge";
 import { PLUS_PRODUCTS, EvidenceInvalid, VerificationUnavailable } from "./storekit";
 import { reserveVerificationUnits } from "../identity/verifications";
+import { bumpProjection } from "../security/sql";
 
 const FRESH_MS = 10 * 60 * 1000;
 const LEASE_MS = 30 * 1000;
@@ -141,11 +142,18 @@ export async function lookupStatus(deps: LookupDeps, otid: string, options: { fo
 /** Marks a successful lookup; runs before the merge statements so the F6
  *  version check can set refresh_required again. */
 export function lookupDoneStatement(db: D1Database, g: Guard, otid: string, owner: string) {
-  return db.prepare(
+  return [
+    // Clearing refresh_required can change the plan, so a push decided before
+    // must be decided again (#27 §3.2).
+    bumpProjection(db, g.where, `SELECT l.installation_id FROM entitlement_links l JOIN apple_lookups a
+        ON a.original_transaction_id = l.entitlement_id AND a.refresh_required = 1 AND a.lease_owner = ?2
+      WHERE l.entitlement_kind = 'subscription' AND l.entitlement_id = ?1`, otid, owner),
+    db.prepare(
     `UPDATE apple_lookups SET fetched_at = ${NOW_MS}, last_success_at = ${NOW_MS}, refresh_required = 0,
             lease_owner = NULL, lease_until = NULL, last_error_code = NULL
       WHERE original_transaction_id = ?1 AND lease_owner = ?2 AND ${g.where}`,
-  ).bind(otid, owner);
+    ).bind(otid, owner),
+  ];
 }
 
 /** Lookup and merge one subscription outside a request (status job, history
@@ -158,7 +166,7 @@ export async function refreshSubscription(
   if (result.kind !== "fetched") return result.kind;
   const merged = await mergeFactsBatch(
     { db: deps.env.DB, journal: deps.journal, backend: deps.env.BACKEND }, deps.ctx, deps.journalFence, result.facts,
-    { before: (g) => [lookupDoneStatement(deps.env.DB, g, otid, result.leaseOwner)] },
+    { before: (g) => lookupDoneStatement(deps.env.DB, g, otid, result.leaseOwner) },
   );
   return merged.ok;
 }

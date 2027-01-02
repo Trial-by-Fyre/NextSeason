@@ -13,11 +13,3 @@ export function newTokenVersion(): string {
 export function sameTokenVersion(sent: string, current: string | null | undefined): boolean {
   return current !== null && current !== undefined && sent === current;
 }
-
-/** Statement for #27: disables only the version that was sent. */
-export function disableTokenVersionStatement(db: D1Database, where: string, installationId: string, sentVersion: string) {
-  return db.prepare(
-    `UPDATE apns_tokens SET disabled_version = token_version
-      WHERE installation_id = ? AND token_version = ? AND ${where}`,
-  ).bind(installationId, sentVersion);
-}

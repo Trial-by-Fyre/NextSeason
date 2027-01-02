@@ -11,7 +11,8 @@ import { CRON_MOTN, providerScheduled } from "../src/provider";
 import type { ShowSnapshot } from "../src/tvmaze/seasons";
 import { count, db, failingOn, faulty, journal, setFlag, setMaintenance, useFreshDatabases } from "./helpers";
 import { activate, bucket, FakeMotn, owner, state, switchMotn, type FakeSeason } from "./motn-world";
-import { seedAssociations, seedInstallation } from "./world";
+import { FakeApns, fanOut, pushOn, run as push } from "./push-world";
+import { seedAssociations, seedInstallation, seedToken } from "./world";
 
 useFreshDatabases();
 
@@ -100,6 +101,27 @@ describe("a run", () => {
     expect(await count(`SELECT COUNT(*) FROM quota_reservations WHERE state = 'committed'`)).toBe(2);
   });
 
+  it("a released season reaches the phone with MotN's service names (#27)", async () => {
+    const motn = await setup();
+    await pushOn();
+    await seedToken((await db().prepare(`SELECT id FROM installations`).first<{ id: string }>())!.id);
+    await db().prepare(`UPDATE installations SET country_changed_at = 0`).run();
+    motn.names = { netflix: "Netflix", apple: "Apple TV" };
+    await run(motn);
+    const checked = await count(`SELECT last_validated_at FROM provider_snapshots WHERE provider = 'motn'`);
+    await later(3 * DAY);
+    await tvmaze(motn, 1, { 1: OLD, 2: day(-1) });
+    streaming(motn, 1, { 1: [OLD, NETFLIX], 2: [day(-1), { us: [["netflix"], ["apple", "buy"]] }] });
+    await run(motn);
+    const event = JSON.parse((await db().prepare(`SELECT payload_json AS p FROM events`).first<{ p: string }>())!.p) as { previousCheckAt: number };
+    expect(event.previousCheckAt).toBe(checked);
+    await fanOut();
+    const apns = new FakeApns();
+    await push(apns);
+    expect(apns.texts).toEqual(["Season 2 is now available: Apple TV (buy), Netflix (subscription)."]);
+    expect(apns.sent[0]!.headers.get("apns-collapse-id")).toMatch(/^av\.[0-9a-f]{32}$/);
+  });
+
   it("a season released while the show is followed alerts once, also if two runs overlap (P3-73, P3-24)", async () => {
     const motn = await setup();
     await run(motn);
@@ -167,7 +189,7 @@ describe("a run", () => {
       return typeof v === "function" ? v.bind(obj) : v;
     } }) as D1Database;
   }
-  const known = () => db().prepare(`INSERT INTO motn_services VALUES ('US', 'netflix', ?1, ?1)`).bind(Date.now()).run();
+  const known = () => db().prepare(`INSERT INTO motn_services (country, service, first_seen_at, last_seen_at) VALUES ('US', 'netflix', ?1, ?1)`).bind(Date.now()).run();
 
   it("demand, the switch and the kind of follower are checked in the step that starts a call (§2.1)", async () => {
     const changes: [string, string, "active" | "provisional"][] = [
@@ -311,7 +333,7 @@ describe("what MotN can't tell (P3-26, P3-46, P3-37)", () => {
   it("an outage ends the run, opens the breaker after three and is probed every two hours", async () => {
     const motn = await setup([1, 2, 3]);
     motn.status = 503;
-    await db().prepare(`INSERT INTO motn_services VALUES ('US', 'netflix', ?1, ?1)`).bind(Date.now()).run();
+    await db().prepare(`INSERT INTO motn_services (country, service, first_seen_at, last_seen_at) VALUES ('US', 'netflix', ?1, ?1)`).bind(Date.now()).run();
     for (let i = 0; i < 5; i++) await runAll(motn, 1);
     expect(motn.calls).toHaveLength(3);
     expect(await count(`SELECT MAX(attempts) FROM motn_shows`)).toBe(0); // not the shows' fault
@@ -608,7 +630,7 @@ describe("the provider Worker", () => {
 });
 
 describe("from the independent review", () => {
-  const known = () => db().prepare(`INSERT INTO motn_services VALUES ('US', 'netflix', ?1, ?1)`).bind(Date.now()).run();
+  const known = () => db().prepare(`INSERT INTO motn_services (country, service, first_seen_at, last_seen_at) VALUES ('US', 'netflix', ?1, ?1)`).bind(Date.now()).run();
 
   it("one show that MotN always fails on doesn't block the others, and is tried less and less", async () => {
     const motn = await setup([1, 2, 3]);

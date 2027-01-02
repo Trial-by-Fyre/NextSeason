@@ -87,6 +87,13 @@ export async function readAll<T>(
   return result.results;
 }
 
+/** Several reads as one consistent picture of the database. */
+export async function readBatch(db: D1Database, ctx: WriteContext, statements: D1PreparedStatement[]): Promise<Record<string, unknown>[][]> {
+  const results = await db.batch<Record<string, unknown>>(statements);
+  recordUsage(ctx, results);
+  return results.map((r) => r.results);
+}
+
 export async function guardedBatch(
   db: D1Database,
   ctx: WriteContext,

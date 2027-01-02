@@ -121,7 +121,7 @@ export async function handleEvidence(rc: RequestContext): Promise<Response> {
   if (facts.transactions.length > 0 || done.length > 0) {
     const merged = await mergeFactsBatch(
       { db: rc.env.DB, journal: rc.env.JOURNAL, backend: rc.env.BACKEND }, rc.ctx, rc.journalFence, facts,
-      { before: (g) => done.map((d) => lookupDoneStatement(rc.env.DB, g, d.otid, d.owner)) },
+      { before: (g) => done.flatMap((d) => lookupDoneStatement(rc.env.DB, g, d.otid, d.owner)) },
     );
     if (!merged.ok) {
       if (merged.reason === "subject_busy") throw subjectBusy();

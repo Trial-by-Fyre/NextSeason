@@ -32,7 +32,7 @@ export const bucket = () => db().prepare(`SELECT * FROM quota_buckets WHERE prov
 export const checkpoint = () => journal().prepare(`SELECT * FROM quota_checkpoints WHERE provider = 'motn' AND period_key = ?`).bind(period().key).first<Record<string, number>>();
 export const state = () => db().prepare(`SELECT * FROM provider_state WHERE provider = 'motn'`).first<Record<string, unknown>>();
 export const switchMotn = (on: boolean) => owner("config_set", "config:motn_enabled", { value: on ? "1" : "0" }).then(async (r) => {
-  await setFlag("schema_version", "4"); // clears the flag cache
+  await setFlag("schema_version", "5"); // clears the flag cache
   return r;
 });
 /** The account, taken over with the dashboard showing `used`, and switched on. */
@@ -51,6 +51,8 @@ export class FakeMotn {
   headers: Record<string, string | null> = {};
   status = 200;
   shows = new Map<string, { id: string; imdb: string; year: number; seasons: FakeSeason[]; listed?: string[]; type?: string; pad?: number }>();
+  /** Display names, where MotN gives one. */
+  names: Record<string, string> = {};
   services: Record<string, string[]> = { us: ["netflix", "apple", "hulu"], jp: ["netflix"] };
   episodes = new Map<number, [season: number, number: number, name: string, airdate: string][]>();
   onCall?: (path: string) => Promise<void>;
@@ -76,7 +78,7 @@ export class FakeMotn {
       const headers = Object.fromEntries(Object.entries(base).filter((h): h is [string, string] => h[1] !== null));
       if (this.status !== 200) return new Response("{}", { status: this.status });
       if (!found) return new Response("{}", { status: 404, headers });
-      if (!show) return Response.json(Object.fromEntries(Object.entries(this.services).map(([c, ids]) => [c, { countryCode: c, services: ids.map((id) => ({ id })) }])), { headers });
+      if (!show) return Response.json(Object.fromEntries(Object.entries(this.services).map(([c, ids]) => [c, { countryCode: c, services: ids.map((id) => ({ id, ...(this.names[id] ? { name: this.names[id] } : {}) })) }])), { headers });
       return Response.json({
         showType: show.type ?? "series", id: show.id, imdbId: show.imdb, firstAirYear: show.year,
         streamingOptions: this.offers(Object.fromEntries((show.listed ?? []).map((c) => [c, [["other"]]]))), ...(show.pad ? { pad: "x".repeat(show.pad) } : {}),

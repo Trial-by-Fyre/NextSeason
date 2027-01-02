@@ -1,12 +1,12 @@
 // GET /v1/installations/current (spec §7.2, Phase 2 §8): computed fresh.
-// serverPushEnabled stays false until #27 turns push_enabled on, so no client
-// disables local monitoring because of Phase 2.
+// serverPushEnabled stays false until the owner turns push_enabled on.
 
 import { guardedBatch } from "./db/guarded";
 import { NOW_MS } from "./db/sql";
 import { requireAuth, type RequestContext } from "./http/context";
 import { json } from "./http/errors";
 import { computePlan } from "./entitlements/plan";
+import { inRollout } from "./demand";
 import { ADMISSIONS_PER_INSTALLATION_DAILY } from "./admission";
 import { eligibleShows } from "./projection";
 import { DAY_MS, RANDOM_TOKEN } from "./security/sql";
@@ -38,6 +38,8 @@ interface InstallationRow {
   token_version: string | null;
   disabled_version: string | null;
   authorization_status: string | null;
+  registration_id: string | null;
+  failing_registration_id: string | null;
   admitted_today: number | null;
 }
 
@@ -48,7 +50,7 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
   const row = await db.prepare(
     `SELECT i.status, i.class, i.current_revision, i.country, i.provisional_expires_at, i.rotation_required_at,
             i.effective_plan, i.plan_reason, i.evidence_revision,
-            t.token_hash, t.token_version, t.disabled_version, t.authorization_status,
+            t.token_hash, t.token_version, t.disabled_version, t.authorization_status, t.registration_id, t.failing_registration_id,
             (SELECT count FROM counters WHERE name = 'admit:' || i.id
                AND window_start = (${NOW_MS} / ${DAY_MS}) * ${DAY_MS}) AS admitted_today
        FROM installations i LEFT JOIN apns_tokens t ON t.installation_id = i.id WHERE i.id = ?`,
@@ -89,6 +91,10 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
   const tokenState = row.token_hash === null ? "none"
     : row.disabled_version !== null && row.disabled_version === row.token_version ? "disabled"
     : ["denied", "notDetermined"].includes(row.authorization_status ?? "") ? "not_authorized" : "usable";
+  // False whenever our pushes wouldn't arrive, so the app keeps its local alerts
+  // (#27 §2.3, §3.6).
+  const serverPushEnabled = rc.flags.pushEnabled && inRollout(auth.installationId, rc.flags.pushRolloutPercent) &&
+    tokenState === "usable" && row.failing_registration_id !== row.registration_id;
   const attention: string[] = [];
   if (row.rotation_required_at !== null) attention.push("rotation_required");
   if (row.status === "provisional") attention.push("upgrade_available");
@@ -115,7 +121,7 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
     watchlistRevision: row.current_revision,
     evidenceRevision: row.evidence_revision,
     country: row.country,
-    serverPushEnabled: rc.flags.pushEnabled,
+    serverPushEnabled,
     readiness: {
       revision: row.current_revision,
       evaluatedAt: new Date(now).toISOString(),

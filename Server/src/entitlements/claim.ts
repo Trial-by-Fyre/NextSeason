@@ -9,7 +9,7 @@ import { requireAuth, type RequestContext } from "../http/context";
 import { ApiError, badRequest, json } from "../http/errors";
 import { reserveVerifications } from "../identity/verifications";
 import { commit } from "../security/live";
-import { DAY_MS } from "../security/sql";
+import { DAY_MS, RANDOM_TOKEN } from "../security/sql";
 import { parseRevision, revisionGuardedCommit, verifyAppTransaction } from "./evidence";
 import { admissionStatements } from "./links";
 
@@ -67,7 +67,8 @@ export async function handleClaim(rc: RequestContext): Promise<Response> {
   // statements link only while the installation's account is this one.
   const requestHash = await sha256Hex(rc.bodyText ?? "");
   await revisionGuardedCommit(rc, revision, requestHash, (where) => [
-    db.prepare(`UPDATE installations SET app_transaction_id = ? WHERE id = ? AND app_transaction_id IS NULL AND ${where}`)
+    db.prepare(`UPDATE installations SET app_transaction_id = ?, projection_token = ${RANDOM_TOKEN}, projection_due_at = ${NOW_MS}
+                 WHERE id = ? AND app_transaction_id IS NULL AND ${where}`)
       .bind(atid, auth.installationId),
     ...(claim.status === "approved" ? admissionStatements(db, where, {
       kind: "complimentary", entitlementId: claim.id, installationId: auth.installationId, appTransactionId: atid,

@@ -92,6 +92,8 @@ export interface Input {
   tv: ShowSnapshot;
   reply: MotnShow;
   stored: Stored | null;
+  /** The last accepted reply before this one (#27 §7.1). */
+  previousCheckAt?: number | null;
   now: number;
   /** When anyone first began monitoring the show, and when this backend took over MotN. */
   monitoredSince: number | null;
@@ -124,14 +126,14 @@ export const listed = (list: ServiceList, country: string, service: string) =>
 
 function change(
   show: { id: number; tv: ShowSnapshot }, season: number, country: string, kind: string, offers: string[],
-  occurrence: number, alert: boolean, newsSince: number,
+  occurrence: number, alert: boolean, newsSince: number, previousCheckAt: number | null,
 ): SemanticChange {
   const premiere = premiereOf(show.tv, season);
   return {
     eventKey: `motn:${show.id}:S${season}:${country}:${kind}:${offers.join(",")}:${occurrence}`,
     kind, country,
     payload: {
-      alert, newsSince, season, premiereDate: premiere?.date ?? null, premiereAt: premiere?.at ?? null, showName: show.tv.name,
+      alert, newsSince, previousCheckAt, season, premiereDate: premiere?.date ?? null, premiereAt: premiere?.at ?? null, showName: show.tv.name,
       offers: offers.map((o) => {
         const [service, type, addon] = o.split("|");
         return { service, type, ...(addon ? { addon } : {}) };
@@ -400,7 +402,7 @@ export function classify(input: Input): Classified {
         const alert = number === newest;
         // A corrected match only makes up for an alert nobody got.
         if (news && demand.has(country) && !(corrected && (c.told || !alert))) {
-          out.changes.push(change({ id: showId, tv }, number, country, kind, added, (c.occurrence ?? 0) + 1, alert, newsSince));
+          out.changes.push(change({ id: showId, tv }, number, country, kind, added, (c.occurrence ?? 0) + 1, alert, newsSince, input.previousCheckAt ?? null));
           if (alert) c.told = true;
         }
         if (gone.length > 0) c.gone = gone.filter((o) => !added.includes(o));
@@ -481,7 +483,7 @@ export function settle(
       removed += offers.length;
       if (demand.has(country)) {
         const since = Math.min(...offers.map((o) => c.missing![o]!.seen));
-        changes.push(change({ id: showId, tv }, Number(number), country, "offer_removed", offers, (c.occurrence ?? 0) + 1, false, since));
+        changes.push(change({ id: showId, tv }, Number(number), country, "offer_removed", offers, (c.occurrence ?? 0) + 1, false, since, null));
       }
       for (const o of offers) delete c.missing![o];
       c.gone = [...new Set([...(c.gone ?? []), ...offers])].sort();

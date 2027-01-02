@@ -66,11 +66,11 @@ describe("authentication statuses (P2-1, P2-2, P2-43)", () => {
     expect(purged.body.error).toBe("unauthenticated");
   });
 
-  it("answers 501 for reconcile after auth (P2-29)", async () => {
+  it("answers reconcile only after auth (P2-29)", async () => {
     const c = new Client();
     expect((await c.call("POST", "/v1/reconcile", { body: {} })).status).toBe(401);
     const d = await c.register();
-    expect((await c.call("POST", "/v1/reconcile", { device: d, body: {} })).status).toBe(501);
+    expect((await c.call("POST", "/v1/reconcile", { device: d, body: {} })).status).toBe(400);
   });
 });
 

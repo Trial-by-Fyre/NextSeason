@@ -20,6 +20,7 @@ import { handleUpgrade } from "../identity/upgrade";
 import { handleRotate } from "../identity/rotate";
 import { handleDelete } from "../identity/delete";
 import { handleCurrent } from "../current";
+import { handleReconcile } from "../reconcile";
 import { handleWatchlist } from "../watchlist";
 import { handleTokenDelete, handleTokenPut } from "../apns-token";
 import { handleEvidence } from "../entitlements/evidence";
@@ -96,10 +97,8 @@ export const ROUTES: Route[] = [
     global: () => ({ name: "claims", windowMs: DAY, limit: 20 }),
   },
   {
-    method: "POST", path: "/v1/reconcile", auth: "live", bodyLimit: 64 * KiB,
+    method: "POST", path: "/v1/reconcile", handler: handleReconcile, auth: "live", bodyLimit: 64 * KiB,
     perInstallation: { name: "reconcile", windowMs: HOUR, limit: 120 },
-    // §9: events and current state arrive with #26/#27.
-    handler: async () => json(501, { error: "not_implemented" }),
   },
 ];
 

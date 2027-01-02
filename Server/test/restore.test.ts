@@ -11,7 +11,8 @@ import {
 import { consume, consumeDeadLetters, dispatch, type Handler } from "../src/outbox";
 import { commit, markDispatched, release, reserve, type QuotaPolicy } from "../src/quota";
 import { checkRestoreCanary } from "../src/restore";
-import { disableTokenVersionStatement, newTokenVersion } from "../src/tokens";
+import { effectStatements } from "../src/security/catalog";
+import { newTokenVersion } from "../src/tokens";
 import { checkpointSelect } from "../scripts/restore/checkpoints.mjs";
 import {
   count, db, FakeQueue, faulty, journal, messageBatch, restoreSnapshot, takeSnapshot, useFreshDatabases,
@@ -322,11 +323,14 @@ describe("operation IDs, ordering and replay (F2)", () => {
 describe("criterion (b): token versions are never reused after a restore", () => {
   async function registerToken(installation: string, version: string) {
     await db().prepare(
-      `INSERT INTO apns_tokens (installation_id, token, token_hash, token_version, authorization_status, updated_at)
-       VALUES (?, 'tok', ?, ?, 'authorized', 0)
-       ON CONFLICT (installation_id) DO UPDATE SET token_version = excluded.token_version, disabled_version = NULL`,
+      `INSERT INTO apns_tokens (installation_id, token, token_hash, token_version, authorization_status, updated_at, registration_id)
+       VALUES (?1, 'tok', ?2, ?3, 'authorized', 0, 'r-' || ?3)
+       ON CONFLICT (installation_id) DO UPDATE SET token_version = excluded.token_version, disabled_version = NULL, registration_id = excluded.registration_id`,
     ).bind(installation, `h-${installation}`, version).run();
   }
+  const disableToken = (where: string, version: string) => effectStatements(
+    { db: db(), where, opId: crypto.randomUUID(), subject: "inst:i1", backend: "dev", mode: "live" },
+    "token_disabled", { installationId: "i1", tokenVersion: version, registrationId: `r-${version}` });
 
   it("P1-R4: versions issued after any restore never equal earlier ones; a delayed failure disables nothing", async () => {
     await db().prepare(`INSERT INTO installations (id, status, environment, created_at, last_contact_at) VALUES ('i1','active','dev',0,0)`).run();
@@ -346,7 +350,7 @@ describe("criterion (b): token versions are never reused after a restore", () =>
     // A delayed APNs 410 for a pre-restore version disables nothing.
     const ctx = await openContext(db());
     for (const old of issued) {
-      const outcome = await guardedBatch(db(), ctx, (g) => [disableTokenVersionStatement(db(), g.where, "i1", old)]);
+      const outcome = await guardedBatch(db(), ctx, (g) => [...disableToken(g.where, old)]);
       expect(outcome.ok && outcome.results[0]!.meta.changes).toBe(0);
     }
     expect(await count(`SELECT COUNT(*) FROM apns_tokens WHERE disabled_version IS NULL`)).toBe(1);
@@ -369,7 +373,7 @@ describe("criterion (b): token versions are never reused after a restore", () =>
     await rb.step2();
     await restoreSnapshot(db(), restorePoint);
     const disable = (ctx: WriteContext, version: string) =>
-      guardedBatch(db(), ctx, (g) => [disableTokenVersionStatement(db(), g.where, "i1", version)]);
+      guardedBatch(db(), ctx, (g) => [...disableToken(g.where, version)]);
     // Before step 5 the restored fence equals the in-flight writer's, but its
     // deadline has passed (the enforced drain): it commits nothing.
     expect(await disable(pastDrain(inFlight), v1)).toEqual({ ok: false, reason: "expired" });

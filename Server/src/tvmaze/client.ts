@@ -25,7 +25,7 @@ export interface ShowDetail {
   updated: number;
   name: string;
   status: ShowStatus;
-  broadcaster: { name: string; country: string | null } | null;
+  broadcaster: { name: string; country: string | null; timezone?: string } | null;
   imdb: string | null;
   seasons: { number: number; premiereDate: string | null; endDate: string | null }[];
   nextEpisode: { season: number | null; number: number | null; airdate: string | null; at: number | null } | null;
@@ -125,7 +125,8 @@ function broadcasterOf(raw: Record<string, unknown>): ShowDetail["broadcaster"] 
   for (const source of [raw.network, raw.webChannel]) {
     if (isObject(source) && typeof source.name === "string") {
       const country = isObject(source.country) && typeof source.country.name === "string" ? source.country.name : null;
-      return { name: source.name, country };
+      const timezone = isObject(source.country) && typeof source.country.timezone === "string" ? source.country.timezone : undefined;
+      return { name: source.name, country, ...(timezone ? { timezone } : {}) };
     }
   }
   return null;

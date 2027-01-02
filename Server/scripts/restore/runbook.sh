@@ -35,7 +35,9 @@
 #
 # The provider Worker (wrangler.provider.jsonc, #26) needs no step of its own: it
 # reads the maintenance flag before every run, and step 1's fence stops a run
-# already in progress. Both Workers must be on the same version after a restore.
+# already in progress. The push Worker (wrangler.push.jsonc, #27) works the same way,
+# and step 7 tells it when the restore was. All Workers must be on the same version
+# after a restore.
 set -euo pipefail
 
 env_name=${1:?backend}; step=${2:?step}; restore_id=${3:?restore id}
@@ -198,6 +200,10 @@ case "$step" in
     ;;
   7)
     require_step 6
+    out=$(d1 "$journal" "$(cat "$here/sql/check-step.sql")")
+    if [[ -n "$(field "$out" runbook_bookmark)" ]]; then # not on the abort path
+      d1 "$main" "$(cat "$here/sql/step7-push.sql")" >/dev/null
+    fi
     d1 "$main" "$(render step7-main.sql)" >/dev/null
     wr queues resume-delivery "$queue"; wr queues resume-delivery "$queue-dlq"
     out=$(d1 "$journal" "$(render step7-journal.sql restore_id="$restore_id")"); expect_step "$out" 0

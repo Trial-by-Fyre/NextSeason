@@ -56,7 +56,7 @@ const PAYLOADS: Record<string, (w: World) => { subject: string; payload: Payload
   complimentary_revoked: (w) => ({ subject: `claim:${w.claim}`, payload: { claimId: w.claim, appTransactionId: w.atid, claimCode: "CODE-1234", claimedAt: 0 } }),
   slot_reassigned: (w) => ({ subject: "ent:subscription:S1", payload: { kind: "subscription", entitlementId: "S1", fromInstallation: w.a.installationId, toInstallation: w.b.installationId } }),
   displacement_reset: () => ({ subject: "ent:subscription:S1", payload: { kind: "subscription", entitlementId: "S1" } }),
-  token_disabled: (w) => ({ subject: `inst:${w.b.installationId}`, payload: { installationId: w.b.installationId, tokenVersion: w.tb.version } }),
+  token_disabled: (w) => ({ subject: `inst:${w.b.installationId}`, payload: { installationId: w.b.installationId, tokenVersion: w.tb.version, registrationId: w.tb.registration } }),
   token_removed: (w) => ({ subject: `inst:${w.a.installationId}`, payload: { installationId: w.a.installationId, tokenHash: w.ta.hash, tokenVersion: w.ta.version } }),
   apple_fact: () => ({
     subject: "sub:S1",

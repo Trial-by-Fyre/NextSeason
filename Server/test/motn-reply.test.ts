@@ -260,7 +260,7 @@ describe("the client", () => {
 
   it("the services list, or a failure if any of it is odd", async () => {
     const list = (body: unknown) => fetchServices(async () => Response.json(body), "k");
-    expect(await list({ us: { countryCode: "us", services: [{ id: "netflix" }, { id: "hulu" }] } })).toMatchObject({ ok: true, value: { US: ["netflix", "hulu"] } });
+    expect(await list({ us: { countryCode: "us", services: [{ id: "netflix", name: "Netflix" }, { id: "hulu" }] } })).toMatchObject({ ok: true, value: { US: [{ id: "netflix", name: "Netflix" }, { id: "hulu", name: null }] } });
     for (const text of [`{"us":{"services":[]},"us":{"services":[]}}`, `{"us":{"services":[{"id":"a","id":"b"}]}}`]) {
       expect(await fetchServices(async () => new Response(text), "k")).toMatchObject({ ok: false, scope: "show" });
     }

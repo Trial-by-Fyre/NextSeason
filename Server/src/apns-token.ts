@@ -11,6 +11,7 @@ import { requireAuth, type RequestContext } from "./http/context";
 import { ApiError, badRequest, json } from "./http/errors";
 import { newTokenVersion } from "./tokens";
 import { commit, installationGuard, runLiveOps, type LiveOp } from "./security/live";
+import { RANDOM_TOKEN } from "./security/sql";
 
 const USABLE = new Set(["authorized", "provisional", "ephemeral"]);
 const WITHDRAWN = new Set(["denied", "notDetermined"]);
@@ -100,7 +101,7 @@ export async function handleTokenPut(rc: RequestContext): Promise<Response> {
     const sameUsable = own?.token_hash === tokenHash && own.disabled_version !== own.token_version;
     if (sameUsable) {
       await commit(rc, (g) => [
-        db.prepare(`UPDATE apns_tokens SET authorization_status = ?, updated_at = ${NOW_MS} WHERE installation_id = ? AND ${g.where}`)
+        db.prepare(`UPDATE apns_tokens SET authorization_status = ?, registration_id = ${RANDOM_TOKEN}, updated_at = ${NOW_MS} WHERE installation_id = ? AND ${g.where}`)
           .bind(status, auth.installationId),
         db.prepare(`UPDATE installations SET token_unusable_since = NULL WHERE id = ? AND ${g.where}`).bind(auth.installationId),
       ], guard);
@@ -109,11 +110,11 @@ export async function handleTokenPut(rc: RequestContext): Promise<Response> {
     const version = newTokenVersion();
     const store = (where: string) => [
       db.prepare(
-        `INSERT INTO apns_tokens (installation_id, token, token_hash, token_version, authorization_status, updated_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ${NOW_MS} WHERE ${where}
+        `INSERT INTO apns_tokens (installation_id, token, token_hash, token_version, authorization_status, updated_at, registration_id)
+         SELECT ?1, ?2, ?3, ?4, ?5, ${NOW_MS}, ${RANDOM_TOKEN} WHERE ${where}
          ON CONFLICT (installation_id) DO UPDATE SET token = excluded.token, token_hash = excluded.token_hash,
            token_version = excluded.token_version, authorization_status = excluded.authorization_status,
-           updated_at = excluded.updated_at, disabled_version = NULL`,
+           updated_at = excluded.updated_at, disabled_version = NULL, registration_id = excluded.registration_id`,
       ).bind(auth.installationId, raw, tokenHash, version, status),
       db.prepare(`UPDATE installations SET token_unusable_since = NULL WHERE id = ? AND ${where}`).bind(auth.installationId),
     ];

@@ -11,7 +11,7 @@ import type { Env } from "../env";
 import { readJournalFlagsUncached, runJournaled } from "../journal";
 import { log } from "../log";
 import { buildMotnPayload, MOTN_ACTIONS, motnConfigRefusal, NEEDS_DETAIL } from "../motn/actions";
-import { CONFIG_KEYS, effectStatements, type Payload } from "./catalog";
+import { CONFIG_KEYS, SWITCHES, effectStatements, type Payload } from "./catalog";
 
 const CLAIM_MS = 5 * 60 * 1000;
 
@@ -105,6 +105,9 @@ async function buildPayload(env: Env, ctx: WriteContext, r: RequestRow): Promise
   if (kind === "config" && r.action === "config_set") {
     const value = args.value;
     if (!CONFIG_KEYS.has(id) || typeof value !== "string") return { ok: false, reason: "bad_config" };
+    if ((id.startsWith("push_") || id.startsWith("reminder_")) && !/^\d{1,3}$/.test(value)) return { ok: false, reason: "bad_value" };
+    if (SWITCHES.has(id) && value !== "0" && value !== "1") return { ok: false, reason: "bad_value" };
+    if (id === "push_rollout_percent" && Number(value) > 100) return { ok: false, reason: "bad_value" };
     const refusal = await motnConfigRefusal(env, id, value);
     if (refusal) return { ok: false, reason: refusal };
     const prev = await db.prepare(`SELECT value FROM config WHERE key = ?`).bind(id).first<{ value: string }>();

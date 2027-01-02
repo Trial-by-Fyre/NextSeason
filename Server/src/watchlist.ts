@@ -11,7 +11,7 @@ import { ApiError, badRequest, json, rateLimited } from "./http/errors";
 import { canonicalJson } from "./identity/client-data";
 import { projectInstallation } from "./projection";
 import { commit, installationGuard } from "./security/live";
-import { DAY_MS, RANDOM_TOKEN } from "./security/sql";
+import { DAY_MS, endPending, RANDOM_TOKEN } from "./security/sql";
 
 export const MAX_SHOWS = 1000; // D23-1 abuse ceiling
 const MIN_ADDED_AT = Date.UTC(2000, 0, 1);
@@ -98,9 +98,9 @@ export async function handleWatchlist(rc: RequestContext): Promise<Response> {
             AND show_id NOT IN (SELECT value FROM json_each(?2)) AND ${g.where}`,
       ).bind(auth.installationId, ids),
       db.prepare(
-        `INSERT INTO watchlist_associations (installation_id, show_id, state, added_at, sort_order, baseline_seq)
+        `INSERT INTO watchlist_associations (installation_id, show_id, state, added_at, sort_order, baseline_seq, tracking_id)
          SELECT ?1, json_extract(value, '$.id'), json_extract(value, '$.state'), json_extract(value, '$.addedAt'),
-                json_extract(value, '$.order'), (SELECT COALESCE(MAX(seq), 0) FROM events)
+                json_extract(value, '$.order'), (SELECT COALESCE(MAX(seq), 0) FROM events), ${RANDOM_TOKEN}
            FROM json_each(?2) WHERE ${g.where}
          ON CONFLICT (installation_id, show_id) DO UPDATE SET
            state = excluded.state, added_at = excluded.added_at, sort_order = excluded.sort_order
@@ -119,12 +119,8 @@ export async function handleWatchlist(rc: RequestContext): Promise<Response> {
       ).bind(auth.installationId, snapshot.revision, hash, snapshot.country, countryChanged ? 1 : 0),
       // A country change sets a new regional baseline and suppresses pending
       // availability deliveries for other countries (spec §5, #18).
-      ...(countryChanged ? [db.prepare(
-        `UPDATE deliveries SET state = 'suppressed', updated_at = ${NOW_MS}
-          WHERE installation_id = ?1 AND state = 'pending'
-            AND event_seq IN (SELECT seq FROM events WHERE country IS NOT NULL AND country IS NOT ?2)
-            AND ${g.where}`,
-      ).bind(auth.installationId, snapshot.country)] : []),
+      ...(countryChanged ? [endPending(db, g.where, "country_changed",
+        "installation_id = ?1 AND country IS NOT NULL AND country IS NOT ?2", auth.installationId, snapshot.country)] : []),
     ], installationGuard(rc, { extraWhere: "current_revision < ?", extraParams: [snapshot.revision] }));
   } catch (error) {
     if (error instanceof ApiError && error.code === "installation_changed") {

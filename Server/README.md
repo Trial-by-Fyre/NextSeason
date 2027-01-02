@@ -1,8 +1,8 @@
 # NextSeason V2 backend
 
-Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24, the Phase 2 registration, entitlements and sync server from #25, the Phase 3 TV data providers from #26, and the push alerts from #27 (in progress). The protocol is in #23. The full designs are [Phase 1](../Documentation/V2/phase1-design.md), [Phase 2](../Documentation/V2/phase2-design.md) and [Phase 3](../Documentation/V2/phase3-design.md), with later decisions in #24, #25 and #26.
+Cloudflare Workers, D1 and Queues backend for server-side monitoring (Milestone 2, Issues #23–#29). This directory holds the Phase 1 foundations from #24, the Phase 2 registration, entitlements and sync server from #25, the Phase 3 TV data providers from #26, and the push alerts and launch catch-up from #27. The protocol is in #23. The full designs are [Phase 1](../Documentation/V2/phase1-design.md), [Phase 2](../Documentation/V2/phase2-design.md), [Phase 3](../Documentation/V2/phase3-design.md) and [Phase 4](../Documentation/V2/phase4-design.md), with later decisions in #24 to #27.
 
-The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current` and App Store Server Notifications at a secret path. Reconcile answers `501` until the last stage of #27.
+The HTTP API covers registration (App Attest), credentials, deletion, Watchlist sync, APNs tokens, entitlement evidence, complimentary claims, `GET /v1/installations/current`, `POST /v1/reconcile` and App Store Server Notifications at a secret path.
 
 New registrations are controlled by two separate switches, both off by default:
 
@@ -39,6 +39,7 @@ Alerts are sent by a third Worker per backend, `src/push.ts` with `wrangler.push
 - **If Apple refuses our key, team or topic** (alert `push_configuration`), all sending stops, nothing is lost, and it goes on by itself once the setup is right.
 - **After a database restore** the runbook's step 7 records the time. News from before it stays in the app; alerts for premieres still ahead are sent, even if that repeats one.
 - `scripts/ops/push-report.sh` shows results, waiting times and the state of the safeguards.
+- **Before giving the Worker a new key,** run `scripts/ops/push-check.mjs`. It asks Apple whether the key works in that environment, without reaching a phone. It can't show whether the key may use our topic; only an accepted alert does.
 
 ## Catching up at launch
 

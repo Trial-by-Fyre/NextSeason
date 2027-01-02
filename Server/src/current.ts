@@ -24,6 +24,12 @@ export function readinessValidUntil(now: number, planValidUntil: number | null, 
   return Math.max(now, Math.min(now + READINESS_MS, ...known));
 }
 
+/** New whenever the show's monitoring begins again, also after a break that the
+ *  app never saw: what it knows about the handover of the show then ends
+ *  (#28 §3.2). The app only compares it. */
+export const monitoringId = (a: { effective_monitoring: number; monitoring_id: string | null }) =>
+  (a.effective_monitoring === 1 && a.monitoring_id !== null ? { monitoringId: a.monitoring_id.slice(0, 12) } : {});
+
 interface InstallationRow {
   status: string;
   class: string | null;
@@ -60,13 +66,13 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
   const plus = result.plan === "plus";
 
   const { results: associations } = await db.prepare(
-    `SELECT a.show_id, a.state, a.added_at, a.effective_monitoring, s.validation, s.admitted_at,
+    `SELECT a.show_id, a.state, a.added_at, a.effective_monitoring, a.monitoring_id, s.validation, s.admitted_at,
             p.show_id IS NOT NULL AS has_snapshot, p.last_validated_at
        FROM watchlist_associations a LEFT JOIN shows s ON s.id = a.show_id
        LEFT JOIN provider_snapshots p ON p.show_id = a.show_id AND p.provider = 'tvmaze' AND p.scope = ''
       WHERE a.installation_id = ? ORDER BY a.sort_order, a.show_id`,
   ).bind(auth.installationId).all<{
-    show_id: number; state: string; added_at: number; effective_monitoring: number;
+    show_id: number; state: string; added_at: number; effective_monitoring: number; monitoring_id: string | null;
     validation: string | null; admitted_at: number | null; has_snapshot: number;
     last_validated_at: number | null;
   }>();
@@ -85,7 +91,7 @@ export async function handleCurrent(rc: RequestContext): Promise<Response> {
     else if (!a.has_snapshot) serverMonitoring = "baseline_pending";
     else if (!rc.flags.tvmazeEnabled || (a.last_validated_at ?? 0) < now - STALE_MS) serverMonitoring = "provider_stale";
     else serverMonitoring = a.effective_monitoring === 1 ? "active" : "pending_validation";
-    return { tvmazeId: a.show_id, serverMonitoring };
+    return { tvmazeId: a.show_id, serverMonitoring, ...monitoringId(a) };
   });
 
   const tokenState = row.token_hash === null ? "none"

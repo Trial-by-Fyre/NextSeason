@@ -3,12 +3,14 @@
 // repeated. Works with push off and changes no delivery.
 
 import { guardedBatch, readBatch } from "./db/guarded";
+import { monitoringId } from "./current";
 import { DETAIL_KIND } from "./demand";
 import { parseJson } from "./http/body";
 import { requireAuth, type RequestContext } from "./http/context";
 import { badRequest, json, unavailable } from "./http/errors";
 import { readJournalFlagsUncached } from "./journal";
 import { NOW_MS } from "./db/sql";
+import { diedSince } from "./push/outcome";
 import { commit, installationGuard } from "./security/live";
 import { PRIORITY } from "./tvmaze/classify";
 import { DAY, HOUR, premiereOf, type ShowSnapshot } from "./tvmaze/seasons";
@@ -20,6 +22,9 @@ const MAX_SHOWS = 200;
 const PAGE_EVENTS = 100;
 const MAX_EVENTS = 500;
 const MAX_STATES = 50;
+const MAX_RESULTS = 50;
+/** Far more than an answer ever needs, and little enough for the response's limit. */
+const MAX_NAMES = 100;
 /** A show's events and state together stay well under the response's limit, so
  *  the first show always fits and every request moves on. */
 const PAGE_BYTES = 256 * KB;
@@ -72,7 +77,9 @@ function parseRequest(body: Record<string, unknown>) {
     };
   });
   if (new Set(shows.map((s) => s.id)).size !== shows.length) throw badRequest("duplicate show");
-  return { epoch: body.epoch, country, upTo: optional(body.upTo, "upTo"), shows };
+  const results = body.alertResults ?? [];
+  if (!Array.isArray(results) || results.length > MAX_RESULTS || !results.every((seq) => whole(seq, 1))) throw badRequest("alertResults");
+  return { epoch: body.epoch, country, upTo: optional(body.upTo, "upTo"), shows, results: [...new Set(results as number[])] };
 }
 
 // ------------------------------------------------------------- reading
@@ -183,6 +190,31 @@ export const STATES = `WITH ${SHOWS},
   sized AS (SELECT *, SUM(size) OVER (ORDER BY ord) - size AS before
               FROM (SELECT *, COALESCE(${bytes("tv")}, 0) + COALESCE(${bytes("offers")}, 0) AS size FROM state))
   SELECT ord, tv, revision, validated_at, offers, offers_validated_at FROM sized WHERE before < ${READ_BYTES} ORDER BY ord`;
+
+/**
+ * Whether the phone still has to announce an event itself (#28 §4.4). `?1`
+ * installation, `?2` the seqs. Covered: an alert that Apple accepted named it, or
+ * we left it out on purpose. The phone then drops its own alert for good, so this
+ * answer never changes again. An unclear try is only waiting. Without evidence,
+ * never. Only the installation's own shows and country are looked at.
+ * A finished fan-out is deleted after 30 days, so a missing one is done. A dead
+ * or parked one may still be replayed; the app waits 72 hours at most.
+ */
+export const RESULTS = `
+  SELECT j.value AS seq,
+         CASE WHEN EXISTS (SELECT 1 FROM json_each(d.covered_seqs) WHERE value = j.value)
+                OR EXISTS (SELECT 1 FROM json_each(d.skipped_seqs) WHERE value = j.value) THEN 'covered'
+              WHEN d.state IN ('pending','submitting') OR (d.state = 'suppressed' AND d.reason = 'superseded') THEN 'waiting'
+              WHEN EXISTS (SELECT 1 FROM delivery_attempts a, json_each(a.named_seqs) n
+                            WHERE a.delivery_id = d.id AND a.outcome = 'unknown' AND n.value = j.value AND NOT ${diedSince("a.id")}) THEN 'waiting'
+              WHEN d.id IS NULL AND EXISTS (SELECT 1 FROM outbox o WHERE o.kind = 'fanout' AND o.ref_key = CAST(e.seq AS TEXT) AND o.state <> 'done') THEN 'waiting'
+              ELSE 'not_covered' END AS result
+    FROM json_each(?2) j LEFT JOIN events e ON e.seq = j.value
+         AND EXISTS (SELECT 1 FROM watchlist_associations w WHERE w.installation_id = ?1 AND w.show_id = e.show_id)
+         AND (e.country IS NULL OR e.country = (SELECT country FROM installations WHERE id = ?1))
+    LEFT JOIN deliveries d ON d.installation_id = ?1
+         AND d.alert_key = COALESCE('g:' || json_extract(e.payload_json, '$.groupKey'), 'e:' || e.seq)
+   ORDER BY j.key`;
 
 // ------------------------------------------------------------- wording the answer
 
@@ -309,6 +341,15 @@ function pageOf(show: ShowRow, rows: EventRow[], cut: boolean) {
   return { events, more, last, oversized };
 }
 
+/** Names for the services in the answer. One without a name isn't listed. */
+function namesFor(shows: object[], all: { service: string; name: string }[]): Record<string, string> {
+  const used = new Set<string>();
+  for (const { events = [], state } of shows as { events?: { offers?: { service: string }[] }[]; state?: { availability: { seasons: { offers: { service: string }[] }[] } } }[]) {
+    for (const { offers = [] } of [...events, ...(state?.availability.seasons ?? [])]) for (const o of offers) used.add(o.service);
+  }
+  return Object.fromEntries(all.filter((n) => used.has(n.service)).slice(0, MAX_NAMES).map((n) => [n.service, n.name]));
+}
+
 // ------------------------------------------------------------- handler
 
 /** The app's proof that it has saved fresh state. Only data checked since the
@@ -343,7 +384,7 @@ export async function handleReconcile(rc: RequestContext): Promise<Response> {
     JSON.stringify(request.shows.map((s) => [s.id, known ? s.after : null, known ? s.availabilityAfter : null, s.wantState ? 1 : 0, s.version])),
     request.country, known ? request.upTo : null, rc.flags.motnEnabled ? 1 : 0, rc.flags.tvmazeEnabled ? 1 : 0,
   ] as const;
-  const [heads, showRows, eventRows, stateRows] = await readBatch(db, rc.ctx, [
+  const [heads, showRows, eventRows, stateRows, results, names] = await readBatch(db, rc.ctx, [
     db.prepare(
       `SELECT current_revision, country, (SELECT CAST(value AS INTEGER) FROM config WHERE key = 'epoch_mirror') AS epoch,
               MAX(COALESCE((SELECT MAX(seq) FROM events), 0), COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = 'events_floor'), 0)) AS top
@@ -356,7 +397,9 @@ export async function handleReconcile(rc: RequestContext): Promise<Response> {
     ).bind(...params),
     db.prepare(EVENTS).bind(...params),
     db.prepare(STATES).bind(...params),
-  ]) as unknown as [Head[], ShowRow[], EventRow[], StateRow[]];
+    db.prepare(RESULTS).bind(installationId, JSON.stringify(known ? request.results : [])),
+    db.prepare(`SELECT service, name FROM motn_services WHERE name IS NOT NULL AND country = (SELECT country FROM installations WHERE id = ?) ORDER BY service`).bind(installationId),
+  ]) as unknown as [Head[], ShowRow[], EventRow[], StateRow[], { seq: number; result: string }[], { service: string; name: string }[]];
   const head = heads[0];
   if (!head) return json(401, { error: "unauthenticated" });
   // A restored database that the runbook hasn't finished with.
@@ -395,7 +438,7 @@ export async function handleReconcile(rc: RequestContext): Promise<Response> {
         more: page.more.season || page.more.offers,
         ...(show.reset || !known ? { cursorReset: true } : {}),
         ...(show.gap ? { gap: true } : {}),
-        ...(current ? { state: current.state, stateVersion: show.version, ...(current.stateAck ? { stateAck: current.stateAck } : {}) } : {}),
+        ...(current ? { state: current.state, stateVersion: show.version, ...monitoringId(show), ...(current.stateAck ? { stateAck: current.stateAck } : {}) } : {}),
       };
       const length = size(answer);
       full = !first && ((wantsState && !row) || eventCount + page.events.length > MAX_EVENTS ||
@@ -423,6 +466,7 @@ export async function handleReconcile(rc: RequestContext): Promise<Response> {
     epoch, watchlistRevision: head.current_revision, country: head.country,
     upTo: known && request.upTo !== null ? Math.min(request.upTo, head.top) : head.top,
     ...(known ? {} : { cursorReset: true }),
+    alertResults: results, serviceNames: namesFor(shows, names),
     shows,
   });
 }

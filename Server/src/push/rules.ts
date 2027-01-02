@@ -71,13 +71,21 @@ export interface Facts {
 }
 
 export type Decision =
-  | { do: "send"; message: Message; seq: number | null; expiresAt: number; validUntil: number | null }
-  | { do: "end"; state: "suppressed" | "expired"; reason: string }
+  /** named: the events that the message is about (#28 §4.4). */
+  | { do: "send"; message: Message; seq: number | null; named: number[]; expiresAt: number; validUntil: number | null }
+  /** skipped: what it would have named, if the phone needn't say it either.
+   *  Not for already_told and premiere_accepted: something else may have been
+   *  announced since, also by the phone, so it has to decide for itself. */
+  | { do: "end"; state: "suppressed" | "expired"; reason: string; skipped?: number[] }
   | { do: "wait"; until: number; expiresAt: number };
+
+/** Seasons in one alert, so that its text and list always fit. Any others aren't
+ *  named, so the phone announces them. */
+export const MAX_NAMED = 20;
 
 export function decide(f: Facts): Decision {
   const { now, delivery: d, settings, installation: i, tv } = f;
-  const drop = (reason: string): Decision => ({ do: "end", state: "suppressed", reason });
+  const drop = (reason: string, skipped?: number[]): Decision => ({ do: "end", state: "suppressed", reason, ...(skipped ? { skipped } : {}) });
 
   // --- Is this person still to be told?
   if (!settings.pushEnabled) return drop("push_off");
@@ -115,13 +123,18 @@ export function decide(f: Facts): Decision {
   }
   if (now >= expiresAt) return { do: "end", state: "expired", reason: "expired" };
 
+  let named = [event.seq];
   let seasons: number[] = [];
   let offers: Offer[] = [];
   switch (d.kind) {
-    case "season_announced":
-      seasons = events.map((e) => e.payload.season!).filter((n) => show.seasons.some((s) => s.number === n) && premiereOf(show, n) === null);
-      if (seasons.length === 0) return drop("superseded");
+    case "season_announced": {
+      const current = events.filter(({ payload: { season: n } }) => show.seasons.some((s) => s.number === n) && premiereOf(show, n!) === null)
+        .slice(0, MAX_NAMED);
+      if (current.length === 0) return drop("superseded");
+      seasons = current.map((e) => e.payload.season!);
+      named = current.map((e) => e.seq);
       break;
+    }
     case "season_scheduled":
     case "season_date_changed":
       if (!sameDate) return drop("superseded");
@@ -164,10 +177,10 @@ export function decide(f: Facts): Decision {
       : d.country !== null ? payload.previousCheckAt ?? payload.newsSince : payload.newsSince;
     if (known < restored) return drop("before_restore");
   }
-  if (!d.premiere && d.counted_at === null && f.alertsToday >= settings.dailyLimit) return drop("daily_limit");
+  if (!d.premiere && d.counted_at === null && f.alertsToday >= settings.dailyLimit) return drop("daily_limit", named);
 
   return {
-    do: "send", seq: event.seq, expiresAt, validUntil: plan.validUntil,
+    do: "send", seq: named[0]!, named, expiresAt, validUntil: plan.validUntil,
     message: messageFor({ kind: d.kind, show, season: d.season, seasons, premiere, offers, names: f.serviceNames, country: i.country, now }),
   };
 }
@@ -194,7 +207,7 @@ function decideReminder(f: Facts, validUntil: number | null): Decision {
   }
   if (d.counted_at === null && f.alertsToday >= settings.dailyLimit) return drop("daily_limit");
   return {
-    do: "send", seq: null, expiresAt, validUntil,
+    do: "send", seq: null, named: [], expiresAt, validUntil,
     message: messageFor({ kind: d.kind, show: tv!.snapshot, season: d.season, seasons: [], premiere, offers: [], names: f.serviceNames, country: null, now }),
   };
 }

@@ -32,7 +32,7 @@ export const bucket = () => db().prepare(`SELECT * FROM quota_buckets WHERE prov
 export const checkpoint = () => journal().prepare(`SELECT * FROM quota_checkpoints WHERE provider = 'motn' AND period_key = ?`).bind(period().key).first<Record<string, number>>();
 export const state = () => db().prepare(`SELECT * FROM provider_state WHERE provider = 'motn'`).first<Record<string, unknown>>();
 export const switchMotn = (on: boolean) => owner("config_set", "config:motn_enabled", { value: on ? "1" : "0" }).then(async (r) => {
-  await setFlag("schema_version", "5"); // clears the flag cache
+  await setFlag("schema_version", "6"); // clears the flag cache
   return r;
 });
 /** The account, taken over with the dashboard showing `used`, and switched on. */

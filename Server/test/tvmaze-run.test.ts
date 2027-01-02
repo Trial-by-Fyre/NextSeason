@@ -782,10 +782,10 @@ describe("provider Worker and what the app sees", () => {
     await setMaintenance(true);
     await go();
     await setMaintenance(false);
-    await setFlag("schema_version", "4");
+    await setFlag("schema_version", "5");
     await go();
     expect(tv.calls).toEqual([]);
-    await setFlag("schema_version", "5");
+    await setFlag("schema_version", "6");
     await go();
     expect(tv.details).toHaveLength(1);
     expect(await count(`SELECT provider_calls FROM usage_daily WHERE component = 'cron:tvmaze'`)).toBe(2);

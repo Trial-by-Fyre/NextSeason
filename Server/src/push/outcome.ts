@@ -30,6 +30,14 @@ const laterOne = (attempt: string, outcomes: string) => `EXISTS (SELECT 1 FROM d
   ON n.registration_id = o.registration_id AND n.rowid > o.rowid WHERE o.id = ${attempt} AND n.outcome IN (${outcomes}))`;
 export const acceptedSince = (attempt: string) => laterOne(attempt, "'accepted'");
 
+/** An unclear try (`attempt`: SQL for its ID) to a token that then proved dead. */
+export const diedSince = (attempt: string) => laterOne(attempt, "'token_bad'");
+
+/** What the tries that Apple accepted were about (#28 §4.4). The phone drops its
+ *  own alert for good when it hears of this, so it only ever grows. */
+const COVERED = `covered_seqs = (SELECT json_group_array(DISTINCT value) FROM (SELECT value FROM json_each(deliveries.covered_seqs)
+  UNION ALL SELECT n.value FROM delivery_attempts a, json_each(a.named_seqs) n WHERE a.id = ?2))`;
+
 /**
  * `mayDisable`: bad tokens may be disabled now. Without that, or without proof
  * that our setup works, a bad token only makes its registration wait.
@@ -81,8 +89,8 @@ export function outcomeStatements(db: D1Database, where: string, t: Try, outcome
   const counted = `counted_at = COALESCE(counted_at, ${NOW_MS})`;
   switch (outcome.is) {
     case "accepted":
-      out.push(change(`state = 'apns_accepted', reason = NULL, ${counted}`, `state <> 'apns_accepted'
-        AND EXISTS (SELECT 1 FROM delivery_attempts WHERE id = ?2 AND delivery_id = ?1 AND outcome = 'accepted')`));
+      // Also when another try was accepted before: this one may have named more.
+      out.push(change(`state = 'apns_accepted', reason = NULL, ${counted}, ${COVERED}`, `EXISTS (SELECT 1 FROM delivery_attempts WHERE id = ?2 AND delivery_id = ?1 AND outcome = 'accepted')`));
       break;
     case "unknown":
       // One more try after the first, none after the second.

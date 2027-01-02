@@ -141,7 +141,7 @@ describe("the newest request decides about a registration (B2, B3)", () => {
     apns.reply = gone(Date.now() + DAY);
     const late = faulty(db(), { beforeBatch: async () => {
       if ((await outcomes()).length === 1 && (await outcomes())[0] === "token_bad") {
-        await db().prepare(`INSERT INTO delivery_attempts SELECT 'newer', delivery_id, 2, 'x', token_version, registration_id, setup, started_at + 1, started_at + 2, 'accepted', 200, NULL FROM delivery_attempts`).run();
+        await db().prepare(`INSERT INTO delivery_attempts SELECT 'newer', delivery_id, 2, 'x', token_version, registration_id, setup, started_at + 1, started_at + 2, 'accepted', 200, NULL, NULL FROM delivery_attempts`).run();
       }
     } });
     await run(apns, {}, { db: late });

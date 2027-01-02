@@ -77,13 +77,18 @@ export interface Push {
 }
 
 /** The notification's JSON, never over Apple's limit: the longer of title and
- *  body is shortened, by whole characters, until it fits. */
-export function payloadFor(message: Message, showID: number, event: { epoch: number; seq: number } | null): string {
+ *  body is shortened, by whole characters, until it fits. With nothing left to
+ *  shorten, it goes without `seqs`, so this always ends. */
+export function payloadFor(message: Message, showID: number, event: { epoch: number; seq: number; seqs?: number[] } | null): string {
   const alert = { title: message.title, body: message.body };
   const size = (text: string) => bytes(JSON.stringify(text)).length;
   for (;;) {
     const json = JSON.stringify({ aps: { alert, sound: "default" }, showID, ...(event ? { event } : {}) });
     if (bytes(json).length <= MAX_PAYLOAD) return json;
+    if (alert.title === "" && alert.body === "") {
+      if (!event?.seqs) throw new Error("payload_too_large");
+      return payloadFor(message, showID, { epoch: event.epoch, seq: event.seq });
+    }
     const longer = size(alert.title) >= size(alert.body) ? "title" : "body";
     const all = [...new Intl.Segmenter("en").segment(alert[longer])].map((s) => s.segment);
     alert[longer] = all.slice(0, Math.floor(all.length * 0.8)).join("");

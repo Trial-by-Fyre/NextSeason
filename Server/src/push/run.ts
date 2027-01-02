@@ -294,8 +294,8 @@ class Run {
         this.summary[decision.state]++;
         if (decision.reason === "daily_limit") await quietly(() => raiseAlert(this.db, this.ctx, "push_daily_limit", "warning"));
         plans.push((where) => [this.db.prepare(
-          `UPDATE deliveries SET state = CASE WHEN ambiguous > 0 THEN 'apns_ambiguous' ELSE ?2 END, reason = ?3, updated_at = ${NOW_MS}
-            WHERE ${stillPending} AND ${where}`).bind(d.id, decision.state, decision.reason)]);
+          `UPDATE deliveries SET state = CASE WHEN ambiguous > 0 THEN 'apns_ambiguous' ELSE ?2 END, reason = ?3, skipped_seqs = ?4, updated_at = ${NOW_MS}
+            WHERE ${stillPending} AND ${where}`).bind(d.id, decision.state, decision.reason, decision.skipped ? JSON.stringify(decision.skipped) : null)]);
         continue;
       }
       const attemptId = newId();
@@ -306,7 +306,8 @@ class Run {
         push: {
           apnsId: newId(), deviceToken: token.token, expiresAt: decision.expiresAt,
           collapseId: await collapseId(d, eventKeys.get(d.event_seq!) ?? d.alert_key),
-          payload: payloadFor(decision.message, d.show_id, decision.seq === null ? null : { epoch, seq: decision.seq }),
+          payload: payloadFor(decision.message, d.show_id, decision.seq === null ? null
+            : { epoch, seq: decision.seq, ...(decision.named.join() === String(decision.seq) ? {} : { seqs: decision.named }) }),
         },
       };
       out.push(claimed);
@@ -334,9 +335,9 @@ class Run {
           f.installation!.projection_token, own.monitoring_id, token.registration, f.tv!.seq, f.motn?.seq ?? null,
           d.kind === REMINDER ? 1 : 0, f.history?.date_alert_at ?? null),
         this.db.prepare(
-          `INSERT INTO delivery_attempts (id, delivery_id, attempt, apns_id, token_version, registration_id, setup, started_at)
-           SELECT ?2, id, attempts, ?3, ?4, ?5, ?6, ${NOW_MS} FROM deliveries WHERE id = ?1 AND attempt_id = ?2 AND state = 'submitting' AND ${where}`,
-        ).bind(d.id, attemptId, claimed.push.apnsId, token.version, token.registration, this.setup),
+          `INSERT INTO delivery_attempts (id, delivery_id, attempt, apns_id, token_version, registration_id, setup, named_seqs, started_at)
+           SELECT ?2, id, attempts, ?3, ?4, ?5, ?6, ?7, ${NOW_MS} FROM deliveries WHERE id = ?1 AND attempt_id = ?2 AND state = 'submitting' AND ${where}`,
+        ).bind(d.id, attemptId, claimed.push.apnsId, token.version, token.registration, this.setup, JSON.stringify(decision.named)),
       ]);
     }
     if (broken.length > 0) {
